@@ -73,6 +73,12 @@ func TestInmemDelayedDeliverySuite(t *testing.T) {
 	eventtest.RunDelayedDeliverySuite(t, inmem.New())
 }
 
+// 分区公平认领契约（拾取按（分区内位次, position）交错，ADR 0016）：inmem
+// 在内存按同一秩语义排序，契约套件全过。
+func TestInmemPartitionFairnessSuite(t *testing.T) {
+	eventtest.RunPartitionFairnessSuite(t, inmem.New())
+}
+
 // Inspector 查询面契约：inmem 原生实现（可选能力按类型断言探测，ADR 0005）。
 func TestInmemInspectorSuite(t *testing.T) {
 	eventtest.RunInspectorSuite(t, inmem.New())

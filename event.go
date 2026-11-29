@@ -71,6 +71,11 @@ type Envelope[T any] struct {
 	// 被取代行不再投递。空串表示未设置。与事件 ID 正交：同 ID 幂等
 	// Append 语义不变（重复 Append 不触发取代）。
 	CoalesceKey string
+	// PartitionKey 是分区键（WithPartitionKey 设置，ADR 0016）：认领拾取
+	// 按（分区内位次, position）交错，同键积压不再挤占其他键。作用域为
+	// (Type, PartitionKey)；空串表示未设置（各自独立成区，行为同无键）。
+	// 广播消费不使用（无簿记、水位语义不变），仅作透传字段。
+	PartitionKey string
 
 	// Attempts 是本次投递的尝试序号（含本次）：新认领为「已失败次数 + 1」，
 	// 接管认领在先前基础上递增。仅认领消费有意义，广播消费恒为 0。
@@ -101,6 +106,15 @@ type RawEnvelope struct {
 	// 水位直接越过，无新边界）；与事件 ID 正交——重复 Append 同 ID 不
 	// 触发取代（幂等语义不变）。空串表示未设置，不参与合并。
 	CoalesceKey string
+	// PartitionKey 是分区键（ADR 0016）：后端原样落库（空串存 NULL）。
+	// Claim 拾取按（分区内位次, position）交错——位次在「同区未终态、未
+	// 取代的本身份在途与可认领行」中按 position 计数，洪泛区每轮至多
+	// 让出队首参与 rank-1 层竞争，其他键不被挤占；无键行各自独立成区，
+	// 全表无键时行为与按 position FIFO 完全一致（退化等价）。位次只计
+	// 当前可认领与在途行：退避中的前驱不阻塞同区后继（分区公平不是分
+	// 区串行），单区独占积压时仍占满批次限额（吞吐不降）。广播消费不
+	// 使用——Fetch 不做交错，水位与 position 语义不变。空串表示未设置。
+	PartitionKey string
 	// Position 是后端定义的全序位置（如 Postgres bigserial），仅用于
 	// 广播消费的已读水位条件（ADR 0004）：core 内存按订阅类型维护、
 	// 只进不退，Fetch 时原样回传。Append 输入侧忽略此字段。
@@ -132,10 +146,11 @@ func wrapHandler[T any](r *Runner, h Handler[T]) func(context.Context, RawEnvelo
 			Payload:     payload,
 			Metadata:    raw.Metadata,
 			OccurredAt:  raw.OccurredAt,
-			DeliverAt:   raw.DeliverAt,
-			CoalesceKey: raw.CoalesceKey,
-			Attempts:    raw.Attempts,
-			LastAttempt: raw.LastAttempt,
+			DeliverAt:    raw.DeliverAt,
+			CoalesceKey:  raw.CoalesceKey,
+			PartitionKey: raw.PartitionKey,
+			Attempts:     raw.Attempts,
+			LastAttempt:  raw.LastAttempt,
 		})
 	}
 }

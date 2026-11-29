@@ -71,8 +71,8 @@ func TestPlan(t *testing.T) {
 		if err != nil {
 			t.Fatalf("PlannedStatements: %v", err)
 		}
-		if len(paired) != 15 {
-			t.Fatalf("plan statements = %d, want 15 (baseline v1: 9 + v2 add-column: 2 + v3 add-column: 1 + v4 coalesce: 3)", len(paired))
+		if len(paired) != 16 {
+			t.Fatalf("plan statements = %d, want 16 (baseline v1: 9 + v2 add-column: 2 + v3 add-column: 1 + v4 coalesce: 3 + v5 partition: 1)", len(paired))
 		}
 		objs := postgresschema.ExpectedObjects("public")
 		if len(objs) != len(paired) {
@@ -102,8 +102,8 @@ func TestPlan(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Plan: %v", err)
 		}
-		if len(plan) != 4 {
-			t.Fatalf("plan versions = %d, want 4", len(plan))
+		if len(plan) != 5 {
+			t.Fatalf("plan versions = %d, want 5", len(plan))
 		}
 		v2 := plan[1]
 		if v2.Number != 2 || len(v2.Statements) != 2 {
@@ -240,6 +240,37 @@ func TestPlan(t *testing.T) {
 			}
 		}
 	})
+	t.Run("VersionFive_Statements_AddPartitionColumnIdempotent", func(t *testing.T) {
+		plan, err := postgresschema.Plan("tenant")
+		if err != nil {
+			t.Fatalf("Plan: %v", err)
+		}
+		v5 := plan[4]
+		if v5.Number != 5 || len(v5.Statements) != 1 {
+			t.Fatalf("v5 = %+v, want exactly 1 add-column statement", v5)
+		}
+		paired, err := postgresschema.PlannedStatements("tenant")
+		if err != nil {
+			t.Fatalf("PlannedStatements: %v", err)
+		}
+		ps := paired[15]
+		if ps.SQL != "ALTER TABLE tenant.event ADD COLUMN IF NOT EXISTS partition_key text;" {
+			t.Fatalf("v5 statement = %q", ps.SQL)
+		}
+		if ps.Object.Kind != event.KindColumn || ps.Object.Name != "tenant.event.partition_key" {
+			t.Fatalf("v5 statement pairs with %+v, want column object tenant.event.partition_key", ps.Object)
+		}
+		if ps.Object.Table != "event" {
+			t.Fatalf("v5 column owning table = %q, want event", ps.Object.Table)
+		}
+		col := ps.Object.Columns[0]
+		if col.NotNull || col.DataType != "text" {
+			t.Fatalf("partition_key must be nullable text: %+v", col)
+		}
+		if !strings.Contains(v5.Statements[0], "ADD COLUMN IF NOT EXISTS") {
+			t.Fatalf("v5 statement must be idempotent ADD COLUMN IF NOT EXISTS: %s", v5.Statements[0])
+		}
+	})
 }
 
 func TestStatements(t *testing.T) {
@@ -370,6 +401,7 @@ func TestExpectedObjects(t *testing.T) {
 			event.KindColumn,
 			event.KindColumn,
 			event.KindIndex,
+			event.KindColumn,
 		}
 		if len(objs) != len(wantKinds) {
 			t.Fatalf("ExpectedObjects = %d, want %d", len(objs), len(wantKinds))
@@ -668,9 +700,9 @@ func TestDiff(t *testing.T) {
 }
 
 func fullSnapshot() postgresschema.Snapshot {
-	eventCols := make([]postgresschema.ColumnState, 0, 9)
-	for _, col := range append(append(postgresschema.EventColumns(), postgresschema.EventVersionColumns()...),
-		postgresschema.EventCoalesceVersionColumns()...) {
+	eventCols := make([]postgresschema.ColumnState, 0, 10)
+	for _, col := range append(append(append(postgresschema.EventColumns(), postgresschema.EventVersionColumns()...),
+		postgresschema.EventCoalesceVersionColumns()...), postgresschema.EventPartitionVersionColumns()...) {
 		eventCols = append(eventCols, postgresschema.ColumnState{
 			Name: col.Name, DataType: col.DataType, NotNull: col.NotNull,
 			HasSequenceDefault: col.Sequence,

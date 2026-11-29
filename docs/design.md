@@ -165,6 +165,16 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
 
 - 认领即抢锁：`event_claim(event_id, consumer_type)` 唯一，只认领无主或租约
   过期行（`FOR UPDATE SKIP LOCKED`，Postgres 后端；语义由契约测试约束）。
+- **分区公平拾取**（[ADR 0016](adr/0016-partition-fair-claim.md)）：拾取按
+  （分区内位次, position）升序交错——位次在「同区未终态、未取代的本身份
+  在途（活跃租约 / 退避中）与可认领行」中按 position 计数，洪泛键的在途
+  工作使其后继行退位、其他键队首（rank-1）优先（max-min 公平）；分区键
+  是信封可选字段 `PartitionKey`（空串 = 未设置），作用域 (Type, key)，与
+  事件 ID、合并键正交。无键行各自独立成区，全表无键时行为与 position
+  FIFO 完全一致（退化等价）；单区独占积压时仍占满批次限额（吞吐不降）；
+  位次只计可认领与在途行——退避中的前驱不阻塞同区后继（分区公平不是分
+  区串行，每键串行属分区单飞、另立能力）；批次内返回顺序不承诺，批次成
+  员构成遵循交错。广播消费不使用（Fetch 不做交错，水位语义不变）。
 - 租约 `lease_until` 即有效期；dispatcher 在订阅级**最大处理时长**内自动
   心跳续租，超时停止续租，租约到期由其他实例接管——挂死 handler 不被无限
   续保。
@@ -249,6 +259,9 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
   不退，不在存储侧簿记。
 - 单类型洪泛会饿死其他类型：编排按类型轮询限额取数。认领侧每轮有效批
   大小为 `min(WithFetchLimit, 空闲并发槽位)`；无空闲槽位时不发起认领。
+  类型内的键级倾斜由分区公平拾取救济（§5.3、
+  [ADR 0016](adr/0016-partition-fair-claim.md)）——两级公平正交：类型级
+  由编排轮询承载，键级由拾取窗口交错承载。
 - 通配订阅（消费全量）基线不允许，订阅必须显式列出类型。
 
 ### 5.5 就近消费
@@ -275,6 +288,7 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
 | 可观测    | otel 指标 + slog + Observer     | 跟随全局装配（未配置 noop 静默，热路径只打点不打日志）；core 计量 driver 操作与消费编排，后端计量迁移生命周期与管理面写操作（`<scope>.migrate` 与 `<scope>.admin.replay`，发射点各自单一，无重复计量）；类型化 Observer 纯旁路（同步回调、库内 recover）；见 ADR 0008 与 api.md §2.9 |
 | 延迟投递    | RawEnvelope.DeliverAt          | 定时投递（[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）：最早投递时刻随信封落库（零值=立即），Fetch / Claim 下推 `deliver_at <= now`（判据时钟由 core 随 FetchQuery.Now / ClaimQuery.Now 下推，过滤在单条操作内完成，ADR 0004）；保留窗口自可投递时刻起算（COALESCE(deliver_at, occurred_at)）——延迟行不因「等待投递」被清理；HeadPosition / position 语义不变；**广播组合边界**：延迟行可被水位越过而不再投递（§5.2），需要定时必达用认领消费；经 Publish 的 `WithDeliverAt` 与事务性入队的 `RawEnvelope.DeliverAt` 均可设置 |
 | 合并投递    | RawEnvelope.CoalesceKey        | 同键最新一次消费（[ADR 0014](adr/0014-coalescing-delivery.md)）：合并键随信封落库（空串=NULL，未设置），作用域为 (Type, key)、与事件 ID 正交（重复 Append 同 ID 不触发取代——幂等与合并正交）；Append 单条 CTE 原子「置同键待消费前驱 superseded + 插入新行」（v1 保守取代范围：仅无任何认领行的待消费前驱，处理中 / 等退避 / 租约过期待接管 / 终态行不动，新事件照常排队）；Fetch / Claim 下推排除被取代行——广播水位直接越过、认领不发放、新消费者身份同样跳过（superseded 是事件行属性）；HeadPosition / position 语义不变（被取代行照常占 position）；被取代的延迟行永不到期投递；superseded 行照常参与保留期清理；窗口语义不内建——去抖经与 `WithDeliverAt` 组合表达（合并键 + deliver_at = now + 静默期，每次新发布自带基线，须每次发布新 ID）；取代行数随 `Driver.Append` 的 `AppendResult` 返回（与落库事实一致），core 发射 `<scope>.append.supersede` 计数；`AppendTx` 的取代与插入同事务（不返回计数，ADR 0012 边界不变）；Postgres 后端为版本计划 v4 加列 `event.coalesce_key` / `event.superseded_at`（expand-only，混合版本下旧二进制照常消费被取代行——合并是优化不是正确性保证） |
+| 分区公平    | RawEnvelope.PartitionKey       | 认领拾取按（分区内位次, position）交错（[ADR 0016](adr/0016-partition-fair-claim.md)）：分区键随信封落库（空串=NULL，未设置），作用域 (Type, key)、与事件 ID 与合并键正交，经 Publish 的 `WithPartitionKey` 与事务性入队的 `RawEnvelope.PartitionKey` 均可设置；位次在「同区未终态、未取代的本身份在途与可认领行」中按 position 计数——洪泛键的在途工作使其后继行退位，其他键队首（rank-1）优先（max-min 公平），单区独占积压仍占满批次限额（吞吐不降）；无键行各自独立成区，全表无键时与 position FIFO 完全一致（退化等价）；退避中的前驱不阻塞同区后继（分区公平不是分区串行——每键串行属分区单飞、另立能力）；批次成员构成遵循交错、批次内返回顺序不承诺；广播消费不使用（Fetch 不做交错，水位与 position 语义不变）；Postgres 后端为版本计划 v5 加列 `event.partition_key`（expand-only、不建索引——分区键不是过滤谓词；混合版本下旧二进制按 position FIFO 消费——公平是调度优化不是正确性保证）；成本口径：秩窗口需枚举全部可认领与在途行，超大积压先合并投递或类型拆分（§9.3） |
 | 跨实例唤醒（可选） | pgxc Wake                    | 低延迟唤醒（[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）：仅信号、不承载投递保证（ADR 0003 边界不变，错过的信号由周期 poll 兜底）。pgxc 原生 LISTEN/NOTIFY——发布侧 INSERT 经 CTE 发 `pg_notify`（仅实际插入行时；通道与 payload 只带 schema 名，不带事件内容；随事务提交可见，事务性入队的信号在提交时刻发出），订阅侧 `Wake` 专用连接 LISTEN `go_event_wake_<schema>`（前缀 + 全名超 63 字节的 schema 走确定性哈希通道名，两侧同源派生必然一致，任意合法 schema 都有通道）、断线有界退避重连，`Bind(*event.LocalWake)` 桥接为 `NotifyAll` 信号（跨实例信号触发本地已挂起的 Fetch/唤醒等待）；postgrec 退化轮询（database/sql 无驱动无关的 LISTEN 接入）；inmem 无跨实例面（同进程 LocalWake 已覆盖） |
 
 ## 7. 仓库布局
@@ -292,7 +306,7 @@ go_event/
 ├── postgrec/        # Postgres 后端（标准库）：event/event_claim 表、SKIP LOCKED、迁移执行
 ├── pgxc/            # Postgres 后端（pgx v5）：event/event_claim 表、SKIP LOCKED、迁移执行
 ├── postgresschema/  # Postgres 方言 DDL 单一事实源：版本计划、期望对象、共享执行器（无驱动依赖）
-├── eventtest/       # 契约测试套件：RunSuite/RunRetentionSuite/RunDelayedDeliverySuite/RunCoalescingSuite/RunMigrationSuite/RunInspectorSuite/RunAdminReplaySuite/RunStoreSuite/RunTransactionalAppendSuite
+├── eventtest/       # 契约测试套件：RunSuite/RunRetentionSuite/RunDelayedDeliverySuite/RunCoalescingSuite/RunPartitionFairnessSuite/RunMigrationSuite/RunInspectorSuite/RunAdminReplaySuite/RunStoreSuite/RunTransactionalAppendSuite
 │   ├── inmem/       # 进程内 Driver（契约测试与使用方本地测试）
 │   └── simmigrate/  # 迁移契约测试的进程内模拟 backend（语句边界故障注入）
 └── docs/
@@ -549,6 +563,15 @@ RabbitMQ、Kafka 排除）见 [ADR 0005](adr/0005-backend-capability-boundary.md
 - **事件链**：correlation\_id / causation\_id 贯穿，追踪一条业务链上的事件族。
 - **批量认领**：一次抢多条，降低高吞吐下的 DB 往返。
 - **限流/背压**：按类型限速，防止下游过载。
+- **分区公平调度**：已落地——见 §6 表格「分区公平」行与 §5.3、
+  [ADR 0016](adr/0016-partition-fair-claim.md)。信封可选字段
+  `PartitionKey`（Publish 的 `WithPartitionKey` 与事务性入队均可设置），
+  认领拾取按（分区内位次, position）交错：类型内的键级积压不再挤占其他
+  键（max-min 公平，单区独占时吞吐不降），无键行为与 position FIFO 完全
+  一致（退化等价）；退避不阻塞同区后继——分区公平不是分区串行，「每键
+  串行」（分区单飞）是另一能力、不做（ADR 0016 §2 已否决备选）；广播消
+  费不使用。Postgres 后端为版本计划 v5 加列（expand-only、不建索引），
+  契约套件 `RunPartitionFairnessSuite`。
 
 ### 9.4 优先级依据
 

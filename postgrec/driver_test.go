@@ -130,6 +130,13 @@ func TestPostgrecDelayedDeliverySuite(t *testing.T) {
 	eventtest.RunDelayedDeliverySuite(t, drv)
 }
 
+// 分区公平认领契约（拾取按（分区内位次, position）交错，ADR 0016）：两段化
+// 拾取（ranked 秩窗口 + picked 加锁重查）的原生实现。
+func TestPostgrecPartitionFairnessSuite(t *testing.T) {
+	_, drv, _ := testDB(t)
+	eventtest.RunPartitionFairnessSuite(t, drv)
+}
+
 // Admin 管理面重放契约（写路径由独立 Admin 承载：postgrec.NewAdmin 构造，
 // 与 Driver 共享连接与命名空间选项，不挂 Driver 类型）。重放事实经
 // ClaimStateReader 装配（SQL 适配 event_claim 行）断言；互斥与操作来源

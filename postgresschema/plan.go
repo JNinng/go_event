@@ -59,6 +59,11 @@ func Plan(schema string) ([]Version, error) {
 		return nil, err
 	}
 	versions = append(versions, Version{Number: 4, Statements: v4})
+	v5, err := v5Statements(schema)
+	if err != nil {
+		return nil, err
+	}
+	versions = append(versions, Version{Number: 5, Statements: v5})
 	// 后续版本在此按 Number 递增追加；每版至少一条语句。
 	return versions, nil
 }
@@ -238,6 +243,26 @@ func v4Statements(schema string) ([]string, error) {
 	stmts = append(stmts, fmt.Sprintf(
 		`CREATE INDEX IF NOT EXISTS %[3]s ON %[1]s.%[2]s (type, coalesce_key) WHERE coalesce_key IS NOT NULL;`,
 		schema, TableEvent, EventCoalesceIndex))
+	return stmts, nil
+}
+
+// v5Statements 分区公平认领版本：event 追加分区键列（partition_key），
+// 支撑认领拾取的分区秩交错（docs/design.md §9.3、ADR 0016）。沿 v2/v3/v4
+// 先例：语句幂等且 expand-only，一条语句恰好构造期望对象集合中的一个列
+// 对象；列可空、无默认值（NULL = 未设置 = 各自成区），对既有行与旧二进制
+// 无害——公平是调度优化不是正确性保证。分区键只参与拾取秩计算、不做过滤
+// 谓词，不建索引。
+func v5Statements(schema string) ([]string, error) {
+	if err := ValidateSchema(schema); err != nil {
+		return nil, err
+	}
+	cols := EventPartitionVersionColumns()
+	stmts := make([]string, 0, len(cols))
+	for _, col := range cols {
+		stmts = append(stmts, fmt.Sprintf(
+			`ALTER TABLE %[1]s.%[2]s ADD COLUMN IF NOT EXISTS %[3]s %[4]s;`,
+			schema, TableEvent, col.Name, ddlType(col.DataType)))
+	}
 	return stmts, nil
 }
 

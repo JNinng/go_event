@@ -63,6 +63,16 @@ func EventCoalesceVersionColumns() []Column {
 // (type, coalesce_key) 部分索引，仅覆盖参与合并的行。
 const EventCoalesceIndex = "event_type_coalesce_idx"
 
+// EventPartitionVersionColumns 返回 event 表基线之后以 ALTER TABLE ...
+// ADD COLUMN IF NOT EXISTS 追加的列（顺序即版本计划 v5 语句顺序）：分区键
+// partition_key，可空、无默认值（NULL = 未设置 = 各自成区，分区公平认领
+// ADR 0016）。不做过滤谓词、不建索引——它只参与认领拾取的分区秩计算。
+func EventPartitionVersionColumns() []Column {
+	return []Column{
+		{Name: "partition_key", DataType: "text"},
+	}
+}
+
 // EventClaimColumns 返回 event_claim 表的期望列（顺序即建表顺序）。仅含
 // 基线 v1 建表列；基线之后以 ADD COLUMN IF NOT EXISTS 追加的列见
 // EventClaimVersionColumns（独立列对象参与期望对象集合，不进本表定义）。
@@ -223,5 +233,14 @@ func ExpectedObjects(schema string) []Object {
 		Table:      TableEvent,
 		KeyColumns: []string{"type", "coalesce_key"},
 	})
+	// v5 分区公平认领：独立列对象（event.partition_key，ADR 0016）。
+	for _, col := range EventPartitionVersionColumns() {
+		objs = append(objs, Object{
+			Kind:    event.KindColumn,
+			Name:    Qualified(schema, TableEvent) + "." + col.Name,
+			Table:   TableEvent,
+			Columns: []Column{col},
+		})
+	}
 	return objs
 }

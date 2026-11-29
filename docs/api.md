@@ -105,6 +105,11 @@ type Envelope[T any] struct {
     // 被取代行不再投递。空串表示未设置。与事件 ID 正交：同 ID 幂等
     // Append 语义不变（重复 Append 不触发取代）。
     CoalesceKey string
+    // PartitionKey 是分区键（WithPartitionKey 设置，ADR 0016）：认领拾取
+    // 按（分区内位次, position）交错，同键积压不再挤占其他键。作用域为
+    // (Type, PartitionKey)；空串表示未设置（各自独立成区，行为同无键）。
+    // 广播消费不使用（无簿记、水位语义不变），仅作透传字段。
+    PartitionKey string
     // Attempts 是本次投递的尝试序号（含本次）：新认领为「已失败次数 + 1」，
     // 接管认领在先前基础上递增。仅认领消费有意义，广播消费恒为 0。
     Attempts    int
@@ -133,6 +138,15 @@ type RawEnvelope struct {
     // 水位直接越过，无新边界）；与事件 ID 正交——重复 Append 同 ID 不
     // 触发取代（幂等语义不变）。空串表示未设置，不参与合并。
     CoalesceKey string
+    // PartitionKey 是分区键（ADR 0016）：后端原样落库（空串存 NULL）。
+    // Claim 拾取按（分区内位次, position）交错——位次在「同区未终态、未
+    // 取代的本身份在途与可认领行」中按 position 计数，洪泛区每轮至多让
+    // 出队首参与 rank-1 层竞争，其他键不被挤占；无键行各自独立成区，
+    // 全表无键时行为与按 position FIFO 完全一致（退化等价）。位次只计
+    // 当前可认领与在途行：退避中的前驱不阻塞同区后继（分区公平不是分
+    // 区串行），单区独占积压时仍占满批次限额（吞吐不降）。广播消费不
+    // 使用——Fetch 不做交错，水位与 position 语义不变。空串表示未设置。
+    PartitionKey string
     // Position 是后端定义的全序位置（如 Postgres bigserial），仅用于
     // 广播消费的已读水位条件（ADR 0004）：core 内存按订阅类型维护、
     // 只进不退，Fetch 时原样回传。
@@ -200,6 +214,15 @@ func WithDeliverAt(t time.Time) PublishOption
 // 照常占 position，广播水位直接越过。
 func WithCoalesceKey(key string) PublishOption
 
+// WithPartitionKey 声明分区键（ADR 0016）：认领消费下，同 (Type,
+// PartitionKey) 作用域内的行构成分区，Claim 拾取按（分区内位次,
+// position）交错——单一键的大量慢任务不再挤占其他键。空串（选项缺省）
+// = 未设置，各行独立成区、行为与按 position FIFO 一致（退化等价）。
+// 位次只计当前可认领与在途行：退避中的前驱不阻塞同区后继（分区公平不
+// 是分区串行）；单区独占积压时仍占满批次限额（吞吐不降）。广播消费不
+// 使用分区键——Fetch 不做交错，水位与 position 语义不变。
+func WithPartitionKey(key string) PublishOption
+
 // WithEventID 显式指定事件 ID，优先于 IDGenerator；空串非法，Publish
 // 返回 ErrEmptyEventID（不静默回退到生成器）。
 func WithEventID(id string) PublishOption
@@ -245,14 +268,19 @@ type Driver interface {
     HeadPosition(ctx context.Context, typ string) (string, error)
 
     // Claim 认领消费：原子认领至多 q.Limit 条「无主、租约过期、退避期满，
-    // 且 DeliverAt 已到期，且未被取代」的行（Postgres 实现为 FOR UPDATE
-    // SKIP LOCKED）。已 done / failed 的行不可认领；接管（租约过期）认领
-    // 递增 claim_count（ADR 0006）；达 q.RetryLimit 的接管认领置 failed
-    // 终态、不再认领（终态判定需认领侧获知上限，故由 core 随条件下推）。
-    // 批次内顺序不承诺（契约仅约束 Fetch 升序）。返回 ClaimResult 汇总
-    // 本轮落库事实（发放租约与接管/终态计数，计数与落库状态一致，
-    // ADR 0011）。被取代行不进拾取窗口（superseded 是事件行属性，对新
-    // 消费者身份同样生效，ADR 0014）。
+    // 且 DeliverAt 已到期，且未被取代」的行（Postgres 实现为两段化拾取：
+    // ranked 秩窗口 + picked 加锁重查，FOR UPDATE SKIP LOCKED，ADR 0016）。
+    // 拾取按（分区内位次, position）升序交错（ADR 0016）：位次在「同区
+    // 未终态、未取代的本身份在途与可认领行」中按 position 计数；无键行
+    // 各自独立成区，全表无键时与按 position FIFO 一致（退化等价）；单区
+    // 独占积压时仍占满 q.Limit（吞吐不降）；退避中的前驱不阻塞同区后继
+    // （分区公平不是分区串行）。已 done / failed 的行不可认领；接管（租
+    // 约过期）认领递增 claim_count（ADR 0006）；达 q.RetryLimit 的接管认
+    // 领置 failed 终态、不再认领（终态判定需认领侧获知上限，故由 core
+    // 随条件下推）。批次成员构成遵循交错、批次内顺序不承诺（契约仅约束
+    // Fetch 升序）。返回 ClaimResult 汇总本轮落库事实（发放租约与接管/
+    // 终态计数，计数与落库状态一致，ADR 0011）。被取代行不进拾取窗口
+    // （superseded 是事件行属性，对新消费者身份同样生效，ADR 0014）。
     Claim(ctx context.Context, q ClaimQuery) (ClaimResult, error)
 
     // Heartbeat 续租：仅当属主凭证匹配时生效；租约过期或已被接管后
@@ -1311,6 +1339,18 @@ func RunDelayedDeliverySuite(t *testing.T, d event.Driver)
 // 终止——核心语义全后端同形实现，必须全过本套件。
 func RunCoalescingSuite(t *testing.T, newDriver func(*testing.T) event.Driver,
     beginTx func(*testing.T, event.Driver) TxSession)
+
+// RunPartitionFairnessSuite 运行分区公平认领契约（拾取按（分区内位次,
+// position）交错，design.md §9.3、ADR 0016）：退化等价（无键 = position
+// FIFO）、洪泛键不挤占（热键积压在前、受害键队首进有限批次）、交错排空
+// 序（位次层内按 position、层间轮转）、单区独占占满限额（吞吐不降）、
+// 无键行各自独立成区、资格边界（被取代 / 延迟 / 终态 / 在途行不进秩窗口
+// 且延迟行不占位次）、退避不阻塞同区后继（分区公平不是分区串行）、信封
+// 透传（Fetch / Claim 原样返回分区键，空键归一空串）、过期租约接管优先
+// 且计数不变（ADR 0011 口径）。d 为构造好的 Driver（判据时钟经 q.Now
+// 下推，全确定性），nil Fatal 终止——核心语义全后端同形实现，必须全过
+// 本套件。
+func RunPartitionFairnessSuite(t *testing.T, d event.Driver)
 
 // RunInspectorSuite 运行只读查询面 event.Inspector 的契约测试
 // （design.md §6/§9.2）：三类查询与 Claim/Fail/Complete 落库事实比对。

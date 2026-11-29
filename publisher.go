@@ -96,6 +96,9 @@ type publishConfig struct {
 	// coalesceKey 是合并投递键声明（WithCoalesceKey，ADR 0014）；空串 =
 	// 未设置，不参与合并。
 	coalesceKey string
+	// partitionKey 是分区键声明（WithPartitionKey，ADR 0016）；空串 =
+	// 未设置，各自独立成区。
+	partitionKey string
 }
 
 // WithEventID 显式指定事件 ID，优先于 IDGenerator；空串非法，
@@ -141,6 +144,17 @@ func WithCoalesceKey(key string) PublishOption {
 	return func(c *publishConfig) { c.coalesceKey = key }
 }
 
+// WithPartitionKey 声明分区键（ADR 0016）：认领消费下，同 (Type,
+// PartitionKey) 作用域内的行构成分区，Claim 拾取按（分区内位次,
+// position）交错——单一键的大量慢任务不再挤占其他键。空串（选项缺省）
+// = 未设置，各行独立成区、行为与按 position FIFO 一致（退化等价）。
+// 位次只计当前可认领与在途行：退避中的前驱不阻塞同区后继（分区公平不
+// 是分区串行）；单区独占积压时仍占满批次限额（吞吐不降）。广播消费不
+// 使用分区键——Fetch 不做交错，水位与 position 语义不变。
+func WithPartitionKey(key string) PublishOption {
+	return func(c *publishConfig) { c.partitionKey = key }
+}
+
 // Publish 发布实现：ID 与 OccurredAt 缺省自动填充（design.md §6）。
 // 显式 WithEventID 优先于 IDGenerator；空串返回 ErrEmptyEventID。
 // 事件侧糖 Event[T].Publish 委托到此。
@@ -168,13 +182,14 @@ func Publish[T any](ctx context.Context, p *Publisher, ev Event[T],
 		return err
 	}
 	raw := RawEnvelope{
-		ID:          id,
-		Type:        ev.Name,
-		Payload:     encoded,
-		Metadata:    cfg.metadata,
-		OccurredAt:  time.Now().UTC(),
-		DeliverAt:   cfg.deliverAt,   // 零值 = 立即可投递（WithDeliverAt 缺省）
-		CoalesceKey: cfg.coalesceKey, // 空串 = 未设置（WithCoalesceKey 缺省）
+		ID:           id,
+		Type:         ev.Name,
+		Payload:      encoded,
+		Metadata:     cfg.metadata,
+		OccurredAt:   time.Now().UTC(),
+		DeliverAt:    cfg.deliverAt,    // 零值 = 立即可投递（WithDeliverAt 缺省）
+		CoalesceKey:  cfg.coalesceKey,  // 空串 = 未设置（WithCoalesceKey 缺省）
+		PartitionKey: cfg.partitionKey, // 空串 = 未设置（WithPartitionKey 缺省）
 	}
 	start := time.Now()
 	res, err := p.drv.Append(ctx, raw)

@@ -209,8 +209,9 @@ func (d *Driver) HeadPosition(_ context.Context, typ string) (string, error) {
 	return strconv.FormatUint(head, 10), nil
 }
 
-// Claim 原子认领至多 Limit 个租约；语义同 event.Driver.Claim。接管与
-// 终态计数随 ClaimResult 返回，与落库事实一致（design.md §9.2）。
+// Claim 原子认领至多 Limit 个租约；语义同 event.Driver.Claim。拾取按
+// （分区内位次, position）交错（ADR 0016）；接管与终态计数随 ClaimResult
+// 返回，与落库事实一致（design.md §9.2）。
 func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
@@ -218,11 +219,15 @@ func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult
 		return event.ClaimResult{}, nil
 	}
 
-	// 候选：无主、租约过期、退避期满、且延迟投递已到期（过滤在认领时
-	// 原子完成，ADR 0004；deliver_at <= now 判据见 ADR 0013 §1）。
+	// 候选：未终态、未取代、延迟投递已到期的行——在途行（active 租约未
+	// 过期、retrying 退避未期满）计位次但不发放（ADR 0016），可认领行
+	// （无主、租约过期、退避期满）计位次且可发放。过滤在认领时原子完成
+	// （ADR 0004；deliver_at <= now 判据见 ADR 0013 §1）。
 	type candidate struct {
-		ev    *storedEvent
-		claim *storedClaim // 可为 nil（无主）
+		ev       *storedEvent
+		claim    *storedClaim // 可为 nil（无主）
+		eligible bool         // 本轮可发放（在途行为 false）
+		rank     int          // 分区内位次（1 起）
 	}
 	var candidates []candidate
 	for _, ev := range d.events {
@@ -238,33 +243,56 @@ func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult
 		key := claimKey{ev.env.ID, q.ConsumerType}
 		c, ok := d.claims[key]
 		if !ok {
-			candidates = append(candidates, candidate{ev, nil})
+			candidates = append(candidates, candidate{ev: ev, eligible: true})
 			continue
 		}
 		switch c.status {
-		case statusActive: // 接管：租约过期且退避期满
-			if c.leaseUntil.After(q.Now) || c.nextEligible.After(q.Now) {
-				continue
-			}
-		case statusRetrying: // 退避期满
-			if c.nextEligible.After(q.Now) {
-				continue
-			}
-		default: // done / failed 不可认领
+		case statusActive: // 在途计位次；接管须租约过期且退避期满
+			eligible := !c.leaseUntil.After(q.Now) && !c.nextEligible.After(q.Now)
+			candidates = append(candidates, candidate{ev: ev, claim: c, eligible: eligible})
+		case statusRetrying: // 在途计位次；重认领须退避期满
+			eligible := !c.nextEligible.After(q.Now)
+			candidates = append(candidates, candidate{ev: ev, claim: c, eligible: eligible})
+		default: // done / failed 不可认领、不计位次
 			continue
 		}
-		candidates = append(candidates, candidate{ev, c})
+	}
+
+	// 分区内位次（ADR 0016）：同区行按 position 序数；无键行各自独立成区
+	// （区身份 = 键值 + 空键行的 id，避免空键行被并为单一分区而误节流）。
+	// 位次在全部候选（在途 + 可认领）上计数，发放只取 eligible 子集——
+	// 洪泛区的在途工作使其后继行退位，其他键队首（rank-1）优先；全表无
+	// 键时全部 rank-1、发放序与 position FIFO 一致（退化等价）；单区独占
+	// 积压时仍占满 Limit（吞吐不降）。
+	partitionOf := func(ev *storedEvent) [2]string {
+		if ev.env.PartitionKey == "" {
+			return [2]string{"", ev.env.ID}
+		}
+		return [2]string{ev.env.PartitionKey, ""}
 	}
 	sort.Slice(candidates, func(i, j int) bool {
+		return candidates[i].ev.position < candidates[j].ev.position
+	})
+	ranks := make(map[[2]string]int, len(candidates))
+	for i := range candidates {
+		p := partitionOf(candidates[i].ev)
+		ranks[p]++
+		candidates[i].rank = ranks[p]
+	}
+	sort.SliceStable(candidates, func(i, j int) bool {
+		if candidates[i].rank != candidates[j].rank {
+			return candidates[i].rank < candidates[j].rank
+		}
 		return candidates[i].ev.position < candidates[j].ev.position
 	})
 
 	// 1) 接管达重试上限的行直接置 failed 终态：不发放、不占用 Limit
 	//    槽位（与 SQL 实现的「先置 failed 再 LIMIT 拾取」一致，ADR 0006/0011）。
-	//    终态时刻随置入写入；接管路径没有本次处理错误，不写摘要。
+	//    终态时刻随置入写入；接管路径没有本次处理错误，不写摘要。置终态
+	//    的下推条件含租约过期，在途行不翻转。
 	terminalFailed := 0
 	for _, cd := range candidates {
-		if cd.claim == nil || cd.claim.status != statusActive {
+		if cd.claim == nil || !cd.eligible || cd.claim.status != statusActive {
 			continue
 		}
 		if cd.claim.claimCount+1 >= q.RetryLimit {
@@ -276,7 +304,7 @@ func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult
 		}
 	}
 
-	// 2) 按 position 升序认领至多 Limit 条。
+	// 2) 按（位次, position）升序认领至多 Limit 条（跳过在途行）。
 	token := newToken()
 	var leases []event.Lease
 	granted := 0
@@ -284,6 +312,9 @@ func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult
 	for _, cd := range candidates {
 		if granted >= q.Limit {
 			break
+		}
+		if !cd.eligible {
+			continue // 在途行：计位次不发放（ADR 0016）
 		}
 		key := claimKey{cd.ev.env.ID, q.ConsumerType}
 		if cd.claim == nil {

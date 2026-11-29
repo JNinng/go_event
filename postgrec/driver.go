@@ -235,7 +235,7 @@ func (d *Driver) Fetch(ctx context.Context, q event.FetchQuery) ([]event.RawEnve
 		}
 	}
 	rows, err := d.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key
+SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key
 FROM %s.event
 WHERE type = $1 AND position > $2
   AND superseded_at IS NULL
@@ -295,25 +295,48 @@ WHERE c.event_id = e.id AND e.type = $1 AND c.consumer_type = $2
 	}
 	terminalFailed := int(terminalRows)
 
-	// 2) 原子认领：两个数据修改 CTE 共享同一拾取窗口；延迟事件按 q.Now 判定到期（ADR 0013 §1），
-	//    被取代行不进拾取窗口（superseded 是事件行属性，对新消费者身份同样生效，ADR 0014）；
-	//    无主 / retrying 重认领走 INSERT（接管不计入——Fail 时已计入，ADR 0006），
-	//    active 过期租约走 UPDATE 接管（计入重试）。迟到 Fail 竞态边界见 ADR 0011。
+	// 2) 原子认领：两段化拾取（分区公平，ADR 0016）。ranked 在无锁窗口内
+	//    计算分区内位次——位次按「同区未终态、未取代的本身份在途（active/
+	//    retrying 任意资格）与可认领行」计数，洪泛区的在途工作使其后继行
+	//    退位，其他键队首（rank-1）优先；无键行各自独立成区（PARTITION BY
+	//    键值 + 空键行的 id，避免 NULL 键被 GROUP 到单一分区而误节流），
+	//    全表无键时全部 rank-1、行为与 position FIFO 一致（退化等价）。
+	//    picked 在加锁窗口内重查可认领资格与 superseded_at（秩计算与加锁
+	//    两段之间认领态可能变化：认领态竞态由 takeover/reclaim 的条件守卫
+	//    兜底，被合并取代的行必须在此排除），按 (rn, position) 升序取限额，
+	//    FOR UPDATE SKIP LOCKED 保持跨实例互斥。延迟事件按 q.Now 判定到期
+	//    （ADR 0013 §1）。无主 / retrying 重认领走 INSERT（接管不计入——
+	//    Fail 时已计入，ADR 0006），active 过期租约走 UPDATE 接管（计入
+	//    重试）。迟到 Fail 竞态边界见 ADR 0011。
 	rows, err := tx.QueryContext(ctx, fmt.Sprintf(`
-WITH picked AS (
-	SELECT e.id, c.status
+WITH ranked AS (
+	SELECT e.id AS event_id,
+	       ROW_NUMBER() OVER (
+	         PARTITION BY e.partition_key,
+	                      CASE WHEN e.partition_key IS NULL THEN e.id END
+	         ORDER BY e.position ASC) AS rn
 	FROM %s.event e
 	LEFT JOIN %s.event_claim c
 	       ON c.event_id = e.id AND c.consumer_type = $2
 	WHERE e.type = $1
 	  AND e.superseded_at IS NULL
 	  AND (e.deliver_at IS NULL OR e.deliver_at <= $3)
+	  AND (c.event_id IS NULL OR c.status IN ('active', 'retrying'))
+),
+picked AS (
+	SELECT e.id, c.status
+	FROM %s.event e
+	JOIN ranked r ON r.event_id = e.id
+	LEFT JOIN %s.event_claim c
+	       ON c.event_id = e.id AND c.consumer_type = $2
+	WHERE e.superseded_at IS NULL
+	  AND (e.deliver_at IS NULL OR e.deliver_at <= $3)
 	  AND (
 	        c.event_id IS NULL
 	     OR (c.status = 'active' AND c.lease_until <= $3 AND c.next_eligible_at <= $3)
 	     OR (c.status = 'retrying' AND c.next_eligible_at <= $3)
 	  )
-	ORDER BY e.position ASC
+	ORDER BY r.rn ASC, e.position ASC
 	LIMIT $4
 	FOR UPDATE OF e SKIP LOCKED
 ),
@@ -348,7 +371,7 @@ reclaim AS (
 SELECT event_id, claim_count, takeover FROM takeover
 UNION ALL
 SELECT event_id, claim_count, takeover FROM reclaim
-`, d.schema, d.schema, d.schema, d.schema, d.schema, d.schema, d.schema),
+`, d.schema, d.schema, d.schema, d.schema, d.schema, d.schema, d.schema, d.schema, d.schema),
 		q.Type, q.ConsumerType, q.Now, q.Limit, token, leaseUntil)
 	if err != nil {
 		return event.ClaimResult{}, fmt.Errorf("postgrec: claim: %w", err)
@@ -418,7 +441,7 @@ SELECT event_id, claim_count, takeover FROM reclaim
 // database/sql 无数组绑定，用动态 IN 参数（driver 无关）。
 func fetchByIDInTx(ctx context.Context, tx *sql.Tx, schema string, ids []string) (map[string]event.RawEnvelope, error) {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, `SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key FROM %s.event WHERE id IN (`, schema)
+	fmt.Fprintf(&sb, `SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key FROM %s.event WHERE id IN (`, schema)
 	args := make([]any, 0, len(ids))
 	for i, id := range ids {
 		if i > 0 {
@@ -577,7 +600,8 @@ func scanEnvelopes(rows *sql.Rows) ([]event.RawEnvelope, error) {
 		var pos int64
 		var deliverAt sql.NullTime   // NULL = 立即可投递（零值）
 		var coalesceKey sql.NullString // NULL = 未设置（空串）
-		if err := rows.Scan(&e.ID, &e.Type, &e.Payload, &meta, &e.OccurredAt, &pos, &deliverAt, &coalesceKey); err != nil {
+		var partitionKey sql.NullString // NULL = 未设置（空串）
+		if err := rows.Scan(&e.ID, &e.Type, &e.Payload, &meta, &e.OccurredAt, &pos, &deliverAt, &coalesceKey, &partitionKey); err != nil {
 			return nil, fmt.Errorf("postgrec: scan envelope: %w", err)
 		}
 		e.Position = strconv.FormatInt(pos, 10)
@@ -586,6 +610,9 @@ func scanEnvelopes(rows *sql.Rows) ([]event.RawEnvelope, error) {
 		}
 		if coalesceKey.Valid {
 			e.CoalesceKey = coalesceKey.String
+		}
+		if partitionKey.Valid {
+			e.PartitionKey = partitionKey.String
 		}
 		if len(meta) > 0 {
 			if err := json.Unmarshal(meta, &e.Metadata); err != nil {

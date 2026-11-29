@@ -1278,3 +1278,62 @@ func TestMigrateUpgradesV3Baseline(t *testing.T) {
 		}
 	})
 }
+
+// 旧二进制（v4）升级：Migrate 幂等补齐 v5 分区键列（event.partition_key，
+// 分区公平认领 ADR 0016），升级随部署隐式发生（ADR 0007）；Verify 对 v4
+// 基线报告缺失列（待升级）。expand-only 加列对既有行与旧二进制无害——
+// 混合版本下旧二进制按 position FIFO 消费（公平是调度优化不是正确性
+// 保证，ADR 0016）。
+func TestMigrateUpgradesV4Baseline(t *testing.T) {
+	db := migrationDB(t)
+
+	t.Run("V4Baseline_Migrate_AddsPartitionColumn", func(t *testing.T) {
+		schema := newMigrationSchema(t, db)
+		for v := 1; v <= 4; v++ {
+			provisionVersion(t, db, schema, v)
+		}
+		if err := postgrec.Migrate(context.Background(), db, postgrec.WithSchema(schema)); err != nil {
+			t.Fatalf("migrate over v4 baseline: %v", err)
+		}
+		if !columnExists(t, db, schema, "event", "partition_key") {
+			t.Fatal("v5 column partition_key not added to event")
+		}
+	})
+	t.Run("V4Baseline_MigrateTwice_Idempotent", func(t *testing.T) {
+		schema := newMigrationSchema(t, db)
+		for v := 1; v <= 4; v++ {
+			provisionVersion(t, db, schema, v)
+		}
+		if err := postgrec.Migrate(context.Background(), db, postgrec.WithSchema(schema)); err != nil {
+			t.Fatalf("migrate 1: %v", err)
+		}
+		if err := postgrec.Migrate(context.Background(), db, postgrec.WithSchema(schema)); err != nil {
+			t.Fatalf("migrate 2: %v", err)
+		}
+	})
+	t.Run("V4Baseline_Verify_ReportsMissingPartitionColumn", func(t *testing.T) {
+		schema := newMigrationSchema(t, db)
+		for v := 1; v <= 4; v++ {
+			provisionVersion(t, db, schema, v)
+		}
+		report, err := postgrec.Verify(context.Background(), db, postgrec.WithSchema(schema))
+		var verifyErr *event.VerifyError
+		if !errors.As(err, &verifyErr) {
+			t.Fatalf("verify on v4 baseline = %v, want *VerifyError (missing v5 column)", err)
+		}
+		requireIssue(t, report,
+			postgresschema.Qualified(schema, "event")+".partition_key",
+			event.KindColumn, event.ProblemMissing)
+	})
+	t.Run("V4Baseline_DriverFirstAppend_UpgradeConverges", func(t *testing.T) {
+		schema := newMigrationSchema(t, db)
+		for v := 1; v <= 4; v++ {
+			provisionVersion(t, db, schema, v)
+		}
+		drv := postgrec.NewDriver(db, postgrec.WithSchema(schema))
+		exerciseDML(t, drv, "t.upgrade5", "up5")
+		if !columnExists(t, db, schema, "event", "partition_key") {
+			t.Fatal("create-mode first use must upgrade v4 baseline with partition_key column")
+		}
+	})
+}

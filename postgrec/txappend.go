@@ -30,8 +30,8 @@ WITH sup AS (
 	RETURNING 1
 ),
 ins AS (
-	INSERT INTO %s.event (id, type, payload, metadata, occurred_at, deliver_at, coalesce_key)
-	VALUES ($1, $2, $3, $4::jsonb, $5, $6, $8)
+	INSERT INTO %s.event (id, type, payload, metadata, occurred_at, deliver_at, coalesce_key, partition_key)
+	VALUES ($1, $2, $3, $4::jsonb, $5, $6, $8, $9)
 	ON CONFLICT (id) DO NOTHING
 	RETURNING 1
 )
@@ -55,6 +55,15 @@ func coalesceKeyArg(key string) any {
 	return key
 }
 
+// partitionKeyArg 把信封的 PartitionKey 归一为落库参数：空串存 NULL（未
+// 设置，各自独立成区），非空原样写入 partition_key（ADR 0016）。
+func partitionKeyArg(key string) any {
+	if key == "" {
+		return nil
+	}
+	return key
+}
+
 // queryRowFunc 是 Append 单语句的执行载体抽象：池连接（普通 Append）与
 // 事务（AppendTx）的 QueryRowContext 同型（*sql.Row），共享同一执行路径。
 type queryRowFunc func(ctx context.Context, query string, args ...any) *sql.Row
@@ -69,7 +78,7 @@ func (d *Driver) execAppend(ctx context.Context, queryRow queryRowFunc,
 	var inserted bool
 	err := queryRow(ctx, fmt.Sprintf(appendInsertSQL, d.schema, d.schema, d.schema, d.schema),
 		e.ID, e.Type, e.Payload, meta, e.OccurredAt, deliverAtArg(e.DeliverAt),
-		time.Now().UTC(), coalesceKeyArg(e.CoalesceKey)).Scan(&superseded, &inserted)
+		time.Now().UTC(), coalesceKeyArg(e.CoalesceKey), partitionKeyArg(e.PartitionKey)).Scan(&superseded, &inserted)
 	if err != nil {
 		return event.AppendResult{}, err
 	}
