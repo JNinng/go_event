@@ -436,7 +436,7 @@ func (r *Runner) pollBroadcast(ctx context.Context, s *subscription) {
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			r.logger.Error("event: broadcast fetch failed",
-				append([]any{"type", s.typ}, logErrAttrs(err))...)
+				append([]any{"type", s.typ}, logErrAttrs(err)...)...)
 		}
 		return
 	}
@@ -480,7 +480,7 @@ func (r *Runner) dispatchBroadcast(ctx context.Context, s *subscription, raw Raw
 		if err != nil {
 			// 广播消费失败即跳过：不重试、不阻塞、不设死信（ADR 0006）。
 			r.logger.Warn("event: broadcast handler failed, skipped",
-				append([]any{"type", s.typ, "event_id", raw.ID}, logErrAttrs(err))...)
+				append([]any{"type", s.typ, "event_id", raw.ID}, logErrAttrs(err)...)...)
 		}
 	}()
 }
@@ -537,7 +537,7 @@ func (r *Runner) pollClaim(ctx context.Context, s *subscription) {
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
 			r.logger.Error("event: claim failed",
-				append([]any{"type", s.typ, "consumer", s.consumerType}, logErrAttrs(err))...)
+				append([]any{"type", s.typ, "consumer", s.consumerType}, logErrAttrs(err)...)...)
 		}
 		return
 	}
@@ -641,7 +641,7 @@ func (r *Runner) processClaim(ctx context.Context, s *subscription, lease Lease)
 	if err != nil {
 		r.logger.Warn("event: claim handler failed",
 			append([]any{"type", s.typ, "consumer", s.consumerType, "event_id",
-				lease.Envelope.ID, "attempts", lease.Attempts}, logErrAttrs(err))...)
+				lease.Envelope.ID, "attempts", lease.Attempts}, logErrAttrs(err)...)...)
 		if ferr := r.drv.Fail(tctx, FailRequest{
 			EventID:      lease.Envelope.ID,
 			ConsumerType: lease.ConsumerType,
@@ -655,7 +655,7 @@ func (r *Runner) processClaim(ctx context.Context, s *subscription, lease Lease)
 		}); ferr != nil {
 			r.metrics.fail.Add(tctx, 1, resultAttrs(resultError))
 			r.logger.Error("event: fail recording failed",
-				append([]any{"event_id", lease.Envelope.ID}, logErrAttrs(ferr))...)
+				append([]any{"event_id", lease.Envelope.ID}, logErrAttrs(ferr)...)...)
 			return
 		}
 		r.metrics.fail.Add(tctx, 1, resultAttrs(resultOK))
@@ -669,7 +669,7 @@ func (r *Runner) processClaim(ctx context.Context, s *subscription, lease Lease)
 	}); cerr != nil {
 		r.metrics.complete.Add(tctx, 1, resultAttrs(resultError))
 		r.logger.Error("event: complete failed",
-			append([]any{"event_id", lease.Envelope.ID}, logErrAttrs(cerr))...)
+			append([]any{"event_id", lease.Envelope.ID}, logErrAttrs(cerr)...)...)
 		return
 	}
 	r.metrics.complete.Add(tctx, 1, resultAttrs(resultOK))
@@ -706,7 +706,7 @@ func (r *Runner) heartbeatLoop(ctx context.Context, s *subscription, lease Lease
 				// （已被接管）时 Heartbeat CAS 不命中静默返回 nil，不会走到这里。
 				r.metrics.heartbeat.Add(hctx, 1, resultAttrs(resultError))
 				r.logger.Warn("event: heartbeat failed, retry next tick",
-					append([]any{"event_id", lease.Envelope.ID}, logErrAttrs(err))...)
+					append([]any{"event_id", lease.Envelope.ID}, logErrAttrs(err)...)...)
 			} else {
 				r.metrics.heartbeat.Add(hctx, 1, resultAttrs(resultOK))
 			}

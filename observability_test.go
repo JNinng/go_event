@@ -717,3 +717,120 @@ func TestAbandonedLease_OnStop_CountsMetricAndObserverEvent(t *testing.T) {
 		t.Fatalf("lease events = %+v, want event %q", leases, obsType.Name)
 	}
 }
+
+type recordedLog struct {
+	msg   string
+	attrs map[string]string
+}
+
+type attrLogRecorder struct {
+	mu   sync.Mutex
+	logs []recordedLog
+}
+
+func (r *attrLogRecorder) Enabled(context.Context, slog.Level) bool { return true }
+func (r *attrLogRecorder) WithAttrs([]slog.Attr) slog.Handler       { return r }
+func (r *attrLogRecorder) WithGroup(string) slog.Handler            { return r }
+func (r *attrLogRecorder) Handle(_ context.Context, rec slog.Record) error {
+	attrs := make(map[string]string, rec.NumAttrs())
+	rec.Attrs(func(a slog.Attr) bool {
+		attrs[a.Key] = a.Value.String()
+		return true
+	})
+	r.mu.Lock()
+	r.logs = append(r.logs, recordedLog{msg: rec.Message, attrs: attrs})
+	r.mu.Unlock()
+	return nil
+}
+
+func (r *attrLogRecorder) findByMsg(msg string) (recordedLog, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, l := range r.logs {
+		if l.msg == msg {
+			return l, true
+		}
+	}
+	return recordedLog{}, false
+}
+
+func TestRunnerErrorLog_HandlerFailed_EmitsStructuredErrorAttrs(t *testing.T) {
+	t.Run("ClaimHandlerFailed_Log_ContainsErrorTypeAndMessageWithoutBadKey", func(t *testing.T) {
+		rec := &attrLogRecorder{}
+		d := newClaimProbeDriver()
+		d.enqueueBatch(prefetchLease("log-claim-1"))
+
+		claimEv := event.Declare[runPayload](prefetchType)
+		run := event.NewRunner(d,
+			event.WithPollInterval(time.Millisecond),
+			event.WithLogger(slog.New(rec)),
+		)
+		if err := claimEv.SubscribeClaim(run, func(context.Context, event.Envelope[runPayload]) error {
+			return errStub
+		}, event.WithConsumerType(prefetchConsumer)); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		ctx := context.Background()
+		if err := run.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		defer func() { _ = run.Stop(context.WithoutCancel(ctx)) }()
+
+		var got recordedLog
+		waitForUnit(t, 2*time.Second, "claim handler failed log", func() bool {
+			var ok bool
+			got, ok = rec.findByMsg("event: claim handler failed")
+			return ok
+		})
+		if _, bad := got.attrs["!BADKEY"]; bad {
+			t.Fatalf("unexpected !BADKEY in log attrs: %+v", got.attrs)
+		}
+		if got.attrs["error.type"] != "*errors.errorString" {
+			t.Fatalf("error.type = %q, want %q (attrs=%+v)", got.attrs["error.type"], "*errors.errorString", got.attrs)
+		}
+		if got.attrs["error"] != errStub.Error() {
+			t.Fatalf("error = %q, want %q (attrs=%+v)", got.attrs["error"], errStub.Error(), got.attrs)
+		}
+	})
+
+	t.Run("BroadcastHandlerFailed_Log_ContainsErrorTypeAndMessageWithoutBadKey", func(t *testing.T) {
+		rec := &attrLogRecorder{}
+		d := newStubDriver()
+		pub := event.NewPublisher(d)
+
+		run := event.NewRunner(d,
+			event.WithPollInterval(time.Millisecond),
+			event.WithLogger(slog.New(rec)),
+		)
+		if err := obsType.SubscribeBroadcast(run, func(context.Context, event.Envelope[runPayload]) error {
+			return errStub
+		}); err != nil {
+			t.Fatalf("subscribe: %v", err)
+		}
+		ctx := context.Background()
+		if err := run.Start(ctx); err != nil {
+			t.Fatalf("start: %v", err)
+		}
+		defer func() { _ = run.Stop(context.WithoutCancel(ctx)) }()
+
+		if err := obsType.Publish(ctx, pub, runPayload{}); err != nil {
+			t.Fatalf("publish: %v", err)
+		}
+
+		var got recordedLog
+		waitForUnit(t, 2*time.Second, "broadcast handler failed log", func() bool {
+			var ok bool
+			got, ok = rec.findByMsg("event: broadcast handler failed, skipped")
+			return ok
+		})
+		if _, bad := got.attrs["!BADKEY"]; bad {
+			t.Fatalf("unexpected !BADKEY in log attrs: %+v", got.attrs)
+		}
+		if got.attrs["error.type"] != "*errors.errorString" {
+			t.Fatalf("error.type = %q, want %q (attrs=%+v)", got.attrs["error.type"], "*errors.errorString", got.attrs)
+		}
+		if got.attrs["error"] != errStub.Error() {
+			t.Fatalf("error = %q, want %q (attrs=%+v)", got.attrs["error"], errStub.Error(), got.attrs)
+		}
+	})
+}
