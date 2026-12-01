@@ -35,6 +35,6 @@ KEEP_SCHEMA=1 go run .
 | 4. 延迟与合并投递 | `demo_delivery_semantics.go` | `WithDeliverAt`、`WithCoalesceKey`（及去抖组合） |
 | 5. 分区公平认领 | `demo_delivery_semantics.go` | `WithPartitionKey`（热键积压下的跨分区交错认领） |
 | 6. 事务性 Outbox | `demo_delivery_semantics.go` | `TransactionalAppender.AppendTx`（`pgx.Tx` 事务回滚与提交） |
-| 7. Inspector 与 Admin | `demo_ops.go` | `Inspector.ClaimState`/`CountStates`/`FailedEvents`（`FailedQuery`、`ClaimStatus`）、`Admin.ReplayFailed`、`AdminReplay*` 枚举、`WithAdminLockWait` + `ErrAdminLockTimeout` |
+| 7. Inspector、Admin 与 Dead-Letter | `demo_ops.go` | `Inspector.ClaimState`/`CountStates`/`FailedEvents`（`FailedQuery`、`ClaimStatus`）、`Admin.ReplayFailed`、`AdminReplay*` 枚举、`WithAdminLockWait` + `ErrAdminLockTimeout`、`WithDeadLetterHandler`/`DeadLetterEvent`/`FailResult` |
 | 8. 底层 Driver 原语 | `demo_ops.go` | `Driver.Append`（`AppendResult`）、`HeadPosition`、`Fetch`、`Claim`（`ClaimResult`/`Lease`）、`Heartbeat`、`Fail`、`Complete`、`SanitizeErrorSummary`、`MaxErrorSummaryBytes` |
 | 9. 可观测汇总 | `demo_ops.go` | OpenTelemetry `MeterProvider` 指标采集（`go_event.*` / `pgxc.*`）与 `Observer`/`ObserverV2`/`ObserverV3`/`ObserverV4` 全回调 |

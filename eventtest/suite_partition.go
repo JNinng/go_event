@@ -301,7 +301,7 @@ func testPartitionBackoffPeerNotBlocked(t *testing.T, d event.Driver) {
 		t.Fatalf("first claim = %v, want [ba1]", leaseIDs(first))
 	}
 	l := first.Leases[0]
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "ba1", ConsumerType: "worker", LeaseToken: l.LeaseToken,
 		// 退避 2s：第三次认领把判据时钟推进 3s 越过退避，同时 ba2 的 30s
 		// 租约仍在期内（在途不发放）。

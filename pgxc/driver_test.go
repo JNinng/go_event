@@ -296,7 +296,7 @@ func TestPgxcLegacyFailedRow_FailedEvents_MapsNullFailedAtToZeroValue(t *testing
 	if len(ls) != 1 {
 		t.Fatalf("claim: %+v", ls)
 	}
-	if err := drv.Fail(ctx, event.FailRequest{
+	if _, err := drv.Fail(ctx, event.FailRequest{
 		EventID: ls[0].Envelope.ID, ConsumerType: ls[0].ConsumerType, LeaseToken: ls[0].LeaseToken,
 		Error: "legacy boom", RetryLimit: 1,
 		Backoff: event.LinearBackoff(time.Millisecond, time.Millisecond), Now: time.Now().UTC(),

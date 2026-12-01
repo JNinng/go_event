@@ -283,23 +283,41 @@ func (d *Driver) Claim(ctx context.Context, q event.ClaimQuery) (event.ClaimResu
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
-	// 1) 接管达重试上限的行：置 failed 终态、不再认领（ADR 0006）。
+	// 1) 接管达重试上限的行：递增 claim_count、置 failed 终态、不再认领（ADR 0006）。
 	//    failed_at 记录进入终态的时刻；接管路径没有本次处理错误，不写摘要。
 	//    置终态的下推条件含「租约过期」，故认领侧终态必经接管路径。
-	terminalTag, err := tx.Exec(ctx, fmt.Sprintf(`
+	termRows, err := tx.Query(ctx, fmt.Sprintf(`
 UPDATE %s.event_claim c
-SET status = 'failed', lease_until = $3, next_eligible_at = '-infinity'::timestamptz,
-	failed_at = $3
+SET claim_count = c.claim_count + 1, status = 'failed', lease_until = $3,
+	next_eligible_at = '-infinity'::timestamptz, failed_at = $3
 FROM %s.event e
 WHERE c.event_id = e.id AND e.type = $1 AND c.consumer_type = $2
   AND c.status = 'active'
   AND c.lease_until <= $3 AND c.next_eligible_at <= $3
-  AND c.claim_count + 1 >= $4`, d.schema, d.schema),
+  AND c.claim_count + 1 >= $4
+RETURNING c.event_id, c.claim_count`, d.schema, d.schema),
 		q.Type, q.ConsumerType, q.Now, q.RetryLimit)
 	if err != nil {
 		return event.ClaimResult{}, fmt.Errorf("pgxc: claim terminal: %w", err)
 	}
-	terminalFailed := int(terminalTag.RowsAffected())
+	type terminalRow struct {
+		eventID string
+		count   int
+	}
+	var terminals []terminalRow
+	for termRows.Next() {
+		var tr terminalRow
+		if err := termRows.Scan(&tr.eventID, &tr.count); err != nil {
+			termRows.Close()
+			return event.ClaimResult{}, fmt.Errorf("pgxc: claim terminal scan: %w", err)
+		}
+		terminals = append(terminals, tr)
+	}
+	termRows.Close()
+	if err := termRows.Err(); err != nil {
+		return event.ClaimResult{}, fmt.Errorf("pgxc: claim terminal rows: %w", err)
+	}
+	terminalFailed := len(terminals)
 
 	// 2) 原子认领（单语句多 CTE 共享同一拾取窗口；两段化拾取，ADR 0016）：
 	//    ranked 在无锁窗口内计算分区内位次——位次按「同区未终态、未取代的
@@ -397,11 +415,14 @@ SELECT event_id, claim_count, takeover FROM reclaim
 
 	// 3) 取回信封拼回；pgx 原生数组绑定。批次内顺序不承诺（契约仅约束
 	//    Fetch 升序）：claimed 来自 RETURNING，顺序无保证。
-	byID := make(map[string]event.RawEnvelope, len(claimed))
-	if len(claimed) > 0 {
-		ids := make([]string, len(claimed))
-		for i, c := range claimed {
-			ids[i] = c.eventID
+	byID := make(map[string]event.RawEnvelope, len(claimed)+len(terminals))
+	if len(claimed) > 0 || len(terminals) > 0 {
+		ids := make([]string, 0, len(claimed)+len(terminals))
+		for _, c := range claimed {
+			ids = append(ids, c.eventID)
+		}
+		for _, tr := range terminals {
+			ids = append(ids, tr.eventID)
 		}
 		rows, err = tx.Query(ctx, fmt.Sprintf(`
 SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key
@@ -442,10 +463,28 @@ FROM %s.event WHERE id = ANY($1) ORDER BY position ASC`, d.schema), ids)
 			Attempts:     c.count + 1, // 含本次认领
 		})
 	}
+	var terminalFailedEvents []event.DeadLetterEvent
+	if len(terminals) > 0 {
+		terminalFailedEvents = make([]event.DeadLetterEvent, 0, len(terminals))
+		for _, tr := range terminals {
+			env, ok := byID[tr.eventID]
+			if !ok {
+				return event.ClaimResult{}, fmt.Errorf("pgxc: terminal failed event %s not found", tr.eventID)
+			}
+			terminalFailedEvents = append(terminalFailedEvents, event.DeadLetterEvent{
+				Envelope:     env,
+				ConsumerType: q.ConsumerType,
+				Reason:       event.DeadLetterReasonLeaseExpired,
+				Attempts:     tr.count,
+				FailedAt:     q.Now,
+			})
+		}
+	}
 	return event.ClaimResult{
-		Leases:         leases,
-		Takeovers:      terminalFailed + grantedTakeovers,
-		TerminalFailed: terminalFailed,
+		Leases:               leases,
+		Takeovers:            terminalFailed + grantedTakeovers,
+		TerminalFailed:       terminalFailed,
+		TerminalFailedEvents: terminalFailedEvents,
 	}, nil
 }
 
@@ -486,13 +525,13 @@ WHERE event_id = $1 AND consumer_type = $2 AND lease_token = $3
 // 使行进入 failed 终态时写入错误摘要与终态时刻：摘要经
 // event.SanitizeErrorSummary 清洗（截断 4 KiB、去控制字符、不落堆栈），
 // 空串视为未提供（NULL）；重试中（retrying）与迟到的 Fail 均不写。
-func (d *Driver) Fail(ctx context.Context, f event.FailRequest) error {
+func (d *Driver) Fail(ctx context.Context, f event.FailRequest) (event.FailResult, error) {
 	if err := d.ensure(ctx); err != nil {
-		return err
+		return event.FailResult{}, err
 	}
 	tx, err := d.pool.Begin(ctx)
 	if err != nil {
-		return fmt.Errorf("pgxc: fail tx: %w", err)
+		return event.FailResult{}, fmt.Errorf("pgxc: fail tx: %w", err)
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
 
@@ -504,14 +543,15 @@ WHERE event_id = $1 AND consumer_type = $2 AND lease_token = $3
   AND status = 'active'
 FOR UPDATE`, d.schema), f.EventID, f.ConsumerType, f.LeaseToken).Scan(&count)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return nil // 迟到的 Fail 不递增、不写摘要、不污染新属主状态（静默）
+		return event.FailResult{}, nil // 迟到的 Fail 不递增、不写摘要、不污染新属主状态（静默）
 	}
 	if err != nil {
-		return fmt.Errorf("pgxc: fail scan: %w", err)
+		return event.FailResult{}, fmt.Errorf("pgxc: fail scan: %w", err)
 	}
 
 	count++
-	if count >= f.RetryLimit {
+	terminal := count >= f.RetryLimit
+	if terminal {
 		var lastErr any
 		if summary := event.SanitizeErrorSummary(f.Error); summary != "" {
 			lastErr = summary
@@ -531,12 +571,12 @@ WHERE event_id = $1 AND consumer_type = $2 AND lease_token = $3`, d.schema),
 			f.Now, f.Now.Add(f.Backoff.Next(count))) // 首次失败 = 1
 	}
 	if err != nil {
-		return fmt.Errorf("pgxc: fail update: %w", err)
+		return event.FailResult{}, fmt.Errorf("pgxc: fail update: %w", err)
 	}
 	if err = tx.Commit(ctx); err != nil {
-		return fmt.Errorf("pgxc: fail commit: %w", err)
+		return event.FailResult{}, fmt.Errorf("pgxc: fail commit: %w", err)
 	}
-	return nil
+	return event.FailResult{TerminalFailed: terminal}, nil
 }
 
 // lazyCleanup 惰性清理：超保留窗口且无活跃租约的行（无论终态与否）均可

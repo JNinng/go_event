@@ -37,7 +37,7 @@ func provisionFailedRow(t *testing.T, drv event.Driver, id, typ, consumerType st
 	if err != nil || len(ls) != 1 {
 		t.Fatalf("claim: %v, leases %d", err, len(ls))
 	}
-	if err := drv.Fail(context.Background(), event.FailRequest{
+	if _, err := drv.Fail(context.Background(), event.FailRequest{
 		EventID: ls[0].Envelope.ID, ConsumerType: ls[0].ConsumerType,
 		LeaseToken: ls[0].LeaseToken, Error: "boom: order rejected",
 		RetryLimit: 1, Backoff: event.LinearBackoff(time.Second, time.Second), Now: time.Now(),

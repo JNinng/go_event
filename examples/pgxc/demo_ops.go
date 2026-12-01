@@ -78,7 +78,7 @@ func demoInspectorAndAdmin(
 
 	// 达到 RetryLimit=1 立即置 failed 终态，错误摘要经过 SanitizeErrorSummary 清洗
 	rawErrMsg := "payment gateway 502\n\ttrace:\x00upstream down"
-	if err := store.Driver.Fail(ctx, event.FailRequest{
+	failRes, err := store.Driver.Fail(ctx, event.FailRequest{
 		EventID:      targetLease.Envelope.ID,
 		ConsumerType: consumer,
 		LeaseToken:   targetLease.LeaseToken,
@@ -86,9 +86,11 @@ func demoInspectorAndAdmin(
 		RetryLimit:   1,
 		Backoff:      event.ExponentialBackoff(time.Second, time.Minute),
 		Now:          now,
-	}); err != nil {
+	})
+	if err != nil {
 		return err
 	}
+	fmt.Printf("[Driver.Fail] terminal_failed=%v\n", failRes.TerminalFailed)
 
 	// 7.1 Inspector.ClaimState
 	cs, ok, err := store.Inspector.ClaimState(ctx, failEventID, consumer)
@@ -164,6 +166,45 @@ func demoInspectorAndAdmin(
 		replayedAgain,
 		event.AdminReplayOK, event.AdminReplayNoEffect,
 		event.AdminReplayCanceled, event.AdminReplayLockTimeout, event.AdminReplayError)
+
+	// 7.7 Dead-Letter 处置钩子（WithDeadLetterHandler）：
+	// 发布一条必然失败的事件（RetryLimit=1），进入 failed 终态时自动触发处置回调
+	dlCh := make(chan event.DeadLetterEvent, 1)
+	dlEvent := event.Declare[OrderCreated]("demo.dead_letter.order")
+	dlRunner := event.NewRunner(store.Driver,
+		event.WithIdentity("dl-worker"),
+		event.WithPollInterval(50*time.Millisecond),
+		event.WithLogger(logger),
+		event.WithDeadLetterHandler(func(_ context.Context, e event.DeadLetterEvent) error {
+			dlCh <- e
+			return nil
+		}),
+	)
+	if err := dlEvent.SubscribeClaim(dlRunner, func(_ context.Context, _ event.Envelope[OrderCreated]) error {
+		return errors.New("downstream rejected permanently")
+	}, event.WithRetryLimit(1)); err != nil {
+		return err
+	}
+	if err := dlRunner.Start(ctx); err != nil {
+		return err
+	}
+	pub := event.NewPublisher(store.Driver)
+	if err := dlEvent.Publish(ctx, pub, OrderCreated{OrderID: "ORD-DL-1", Amount: 99},
+		event.WithEventID("ord-dead-letter-1")); err != nil {
+		_ = dlRunner.Stop(ctx)
+		return err
+	}
+	select {
+	case dl := <-dlCh:
+		fmt.Printf("[DeadLetterHandler] id=%s consumer=%s reason=%s attempts=%d last_error=%q failed_at=%s\n",
+			dl.Envelope.ID, dl.ConsumerType, dl.Reason, dl.Attempts, dl.LastError, dl.FailedAt.Format(time.RFC3339))
+	case <-time.After(3 * time.Second):
+		_ = dlRunner.Stop(ctx)
+		return errors.New("timed out waiting for DeadLetterHandler")
+	}
+	if err := dlRunner.Stop(ctx); err != nil {
+		return err
+	}
 
 	return nil
 }

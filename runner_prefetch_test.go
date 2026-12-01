@@ -111,11 +111,11 @@ func (d *claimProbeDriver) Complete(_ context.Context, c event.CompleteRequest) 
 	return nil
 }
 
-func (d *claimProbeDriver) Fail(_ context.Context, f event.FailRequest) error {
+func (d *claimProbeDriver) Fail(_ context.Context, f event.FailRequest) (event.FailResult, error) {
 	d.probeMu.Lock()
 	defer d.probeMu.Unlock()
 	d.fails = append(d.fails, f)
-	return nil
+	return event.FailResult{}, nil
 }
 
 // failedRequests 已记录的 Fail 请求（保持调用顺序）。

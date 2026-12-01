@@ -68,7 +68,9 @@ type Driver interface {
 	// （CAS），迟到的 Fail 不递增、不污染新属主状态。f.Error 摘要
 	// （经 SanitizeErrorSummary 清洗）与 failed_at 仅终态写入，口径见
 	// design.md §5.3：认领侧接管终态只写 failed_at（无本次处理错误）。
-	Fail(ctx context.Context, f FailRequest) error
+	// 返回 FailResult 汇总本次落库事实（TerminalFailed 仅在本次 CAS 命中
+	// 并翻转至 failed 终态时为 true）；错误时返回零值。
+	Fail(ctx context.Context, f FailRequest) (FailResult, error)
 }
 
 // AppendResult 一次 Append 的落库事实汇总（design.md §9.2、ADR 0014）：
@@ -119,9 +121,37 @@ type ClaimQuery struct {
 // 计数与落库事实严格一致，可经 Inspector.ClaimState / claim_count 对账；
 // len(Leases) == 0 表示本轮无发放（nil 性不作承诺，调用方以 len 判断）。
 type ClaimResult struct {
-	Leases         []Lease // 本次发放的租约（至多 q.Limit 条；批次内顺序不承诺）
-	Takeovers      int     // 接管发放数量（含终态接管）
-	TerminalFailed int     // 认领动作直接置 failed 的数量
+	Leases               []Lease           // 本次发放的租约（至多 q.Limit 条；批次内顺序不承诺）
+	Takeovers            int               // 接管发放数量（含终态接管）
+	TerminalFailed       int               // 认领动作直接置 failed 的数量
+	TerminalFailedEvents []DeadLetterEvent // 本轮认领动作直接置 failed 的事件明细（len 与 TerminalFailed 一致）
+}
+
+// FailResult 一次 Fail 的落库事实汇总。
+//   - TerminalFailed：本次 Fail 是否由属主 CAS 命中并使该行进入 failed 终态。
+//     CAS 未命中（迟到的 Fail）或仅转入 retrying 时均为 false。
+type FailResult struct {
+	TerminalFailed bool
+}
+
+// DeadLetterReason 事件进入 failed 终态的原因枚举。
+type DeadLetterReason string
+
+const (
+	// DeadLetterReasonHandlerFailed 显式 Fail 使重试计数达 RetryLimit 进入 failed 终态。
+	DeadLetterReasonHandlerFailed DeadLetterReason = "handler_failed"
+	// DeadLetterReasonLeaseExpired 租约过期接管使重试计数达 RetryLimit，在 Claim 内直接置 failed 终态。
+	DeadLetterReasonLeaseExpired DeadLetterReason = "lease_expired"
+)
+
+// DeadLetterEvent 事件进入 failed 终态的处置载体。
+type DeadLetterEvent struct {
+	Envelope     RawEnvelope      // 原始事件信封（含 ID、Type、Payload、Metadata 等）
+	ConsumerType string           // 认领消费者身份
+	Reason       DeadLetterReason // 进入终态的原因（handler_failed / lease_expired）
+	Attempts     int              // 累计失败/接管次数（进入终态时 >= RetryLimit）
+	LastError    string           // 经 SanitizeErrorSummary 清洗的失败摘要（接管终态时为空串）
+	FailedAt     time.Time        // 进入 failed 终态的时刻
 }
 
 // Lease 认领结果：一次租约的属主凭证。租约不承载接管标记——接管与

@@ -299,8 +299,9 @@ type Driver interface {
     // （SanitizeErrorSummary）与时刻写入 last_error / failed_at；重试中
     // （未到终态）与迟到的 Fail 均不写摘要与时间。认领侧的接管终态
     // （达 RetryLimit 直接置 failed）只写 failed_at，不写摘要（无本次
-    // 处理错误）。
-    Fail(ctx context.Context, f FailRequest) error
+    // 处理错误）。返回 FailResult 汇总本次落库事实（TerminalFailed 仅在
+    // 本次 CAS 命中并翻转至 failed 终态时为 true）；错误时返回零值。
+    Fail(ctx context.Context, f FailRequest) (FailResult, error)
 }
 ```
 
@@ -336,14 +337,41 @@ type ClaimQuery struct {
     Now          time.Time     // 租约过期、退避与延迟投递（deliver_at）判据的时钟，由 core 下推
 }
 
-// ClaimResult 一次认领轮的结果与落库事实汇总（design.md §9.2、ADR 0011）。
+// ClaimResult 一次认领轮的结果与落库事实汇总（design.md §9.2、ADR 0011、ADR 0017）。
 // 计数与落库状态严格一致，供观测面计量与 Inspector 对账。
 type ClaimResult struct {
-    Leases         []Lease // 本次发放的租约（至多 q.Limit 条；批次内顺序不承诺）
-    Takeovers      int     // 接管发放数量（含接管后直接置 failed 的终态接管；
-                            // 无主首认与 Fail 退避期满的重认领不计入）
-    TerminalFailed int     // 认领动作因 claim_count 达 RetryLimit 直接置
-                            // failed 的数量；一次终态接管同时计入两者
+    Leases               []Lease           // 本次发放的租约（至多 q.Limit 条；批次内顺序不承诺）
+    Takeovers            int               // 接管发放数量（含接管后直接置 failed 的终态接管；
+                                           // 无主首认与 Fail 退避期满的重认领不计入）
+    TerminalFailed       int               // 认领动作因 claim_count 达 RetryLimit 直接置
+                                           // failed 的数量；一次终态接管同时计入两者
+    TerminalFailedEvents []DeadLetterEvent // 本轮认领动作直接置 failed 的事件明细
+                                           // （len 与 TerminalFailed 一致，ADR 0017）
+}
+
+// FailResult 一次 Fail 的落库事实汇总（ADR 0017）。
+// TerminalFailed 仅在本次属主 CAS 命中并使该行进入 failed 终态时为 true；
+// CAS 未命中（迟到的 Fail）或仅转入 retrying 时均为 false。
+type FailResult struct {
+    TerminalFailed bool
+}
+
+// DeadLetterReason 事件进入 failed 终态的原因枚举（ADR 0017）。
+type DeadLetterReason string
+
+const (
+    DeadLetterReasonHandlerFailed DeadLetterReason = "handler_failed"
+    DeadLetterReasonLeaseExpired  DeadLetterReason = "lease_expired"
+)
+
+// DeadLetterEvent 事件进入 failed 终态的处置载体（ADR 0017）。
+type DeadLetterEvent struct {
+    Envelope     RawEnvelope      // 原始事件信封（不含运行时 Attempts/LastAttempt）
+    ConsumerType string           // 认领消费者身份
+    Reason       DeadLetterReason // 进入终态原因（handler_failed / lease_expired）
+    Attempts     int              // 累计失败/接管次数
+    LastError    string           // 经 SanitizeErrorSummary 清洗的失败摘要（接管终态为空串）
+    FailedAt     time.Time        // 进入 failed 终态的时刻
 }
 
 // Lease 认领结果：一次租约的属主凭证。租约不承载接管标记——接管与
@@ -450,6 +478,11 @@ func WithRunnerCodec(c Codec) RunnerOption        // 缺省 JSON
 func WithPollInterval(d time.Duration) RunnerOption
 func WithLocalWake(w *LocalWake) RunnerOption     // 唤醒信号路由入口（ADR 0003）
 func WithLogger(l *slog.Logger) RunnerOption      // 缺省 slog.Default()
+func WithDeadLetterHandler(h DeadLetterHandler) RunnerOption // 终态处置钩子（ADR 0017）
+
+// DeadLetterHandler 事件进入 failed 终态时的处置钩子（best-effort，独立 goroutine 执行，
+// 纳入 Runner.Stop 优雅等待；返回错误或 panic 仅记日志、不重试）。
+type DeadLetterHandler func(ctx context.Context, e DeadLetterEvent) error
 ```
 
 ```go
@@ -479,9 +512,9 @@ func WithBackoff(b Backoff) SubscribeOption             // 缺省 ExponentialBac
 // 即时生效（ADR 0015）。
 func (r *Runner) Start(ctx context.Context) error
 
-// Stop 优雅停机：停止认领/拉取，等待在途 handler 跑完（design.md §9.1）。
-// 在途 handler 的 ctx 不因停机取消（停机不把在途事件记为失败）；
-// Stop 的 ctx 超时是调用方兜底。
+// Stop 优雅停机：停止认领/拉取，等待在途 handler 与 dead-letter 钩子跑完
+// （design.md §9.1、ADR 0017）。在途回调的 ctx 不因停机取消（停机不把在途事件
+// 记为失败）；Stop 的 ctx 超时是调用方兜底。
 func (r *Runner) Stop(ctx context.Context) error
 
 // Run 便捷封装：Start 后阻塞至 ctx 取消，再 Stop。

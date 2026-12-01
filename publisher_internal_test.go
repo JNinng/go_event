@@ -27,7 +27,7 @@ func (noopDriver) Heartbeat(context.Context, HeartbeatRequest) error { return ni
 
 func (noopDriver) Complete(context.Context, CompleteRequest) error { return nil }
 
-func (noopDriver) Fail(context.Context, FailRequest) error { return nil }
+func (noopDriver) Fail(context.Context, FailRequest) (FailResult, error) { return FailResult{}, nil }
 
 // 带 LocalWake 的空串显式 ID 发布：返回 ErrEmptyEventID 且不向该类型发
 // 唤醒信号（docs/api.md §2.3）。唤醒通道是包内私有实现，只能在内部测试

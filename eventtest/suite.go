@@ -48,6 +48,8 @@ func RunSuite(t *testing.T, d event.Driver) {
 	t.Run("ConcurrentClaimers_Claim_DisjointNoDoubleGrant", func(t *testing.T) { testClaimConcurrentDisjoint(t, d) })
 	t.Run("ExpiredLease_Claim_TakeoverIncrementsAttempts", func(t *testing.T) { testClaimTakeover(t, d) })
 	t.Run("OverLimitTakeover_Claim_TerminalNoLease", func(t *testing.T) { testClaimOverLimitTerminal(t, d) })
+	t.Run("OverLimitTakeover_ClaimResult_ReturnsDeadLetterEvents", func(t *testing.T) { testClaimOverLimitReturnsDeadLetterEvents(t, d) })
+	t.Run("TerminalFail_FailResult_ReportsTerminalOnlyOnTransition", func(t *testing.T) { testFailResultTerminalOnlyOnTransition(t, d) })
 	t.Run("OverLimitRow_Claim_DoesNotConsumeLimitSlot", func(t *testing.T) { testClaimOverLimitSlot(t, d) })
 	t.Run("FailRetryReclaim_ClaimResult_NotTakeover", func(t *testing.T) { testFailRetryReclaimNotTakeover(t, d) })
 	t.Run("RetryingOverLimitRow_ClaimResult_NoTerminalOnClaim", func(t *testing.T) { testRetryingOverLimitRowNoTerminalOnClaim(t, d) })

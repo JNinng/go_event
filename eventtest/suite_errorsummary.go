@@ -42,7 +42,7 @@ func terminalClaim(t *testing.T, d event.Driver, typ, consumerType string) event
 // terminalFail 以 RetryLimit=1 使本次 Fail 必然进入 failed 终态。
 func terminalFail(t *testing.T, d event.Driver, ls event.Lease, errorText string, now time.Time) {
 	t.Helper()
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: ls.Envelope.ID, ConsumerType: ls.ConsumerType, LeaseToken: ls.LeaseToken,
 		Error: errorText, RetryLimit: 1, Backoff: linearBackoffMs(), Now: now,
 	}); err != nil {
@@ -86,7 +86,7 @@ func testFailSummaryRetryingUnwritten(t *testing.T, d event.Driver, rd ClaimStat
 	typ := t.Name()
 	appendEvent(t, d, "es-fn1", typ, "1", nil)
 	ls := terminalClaim(t, d, typ, "fn")
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: ls.Envelope.ID, ConsumerType: ls.ConsumerType, LeaseToken: ls.LeaseToken,
 		Error: "transient boom", RetryLimit: 5, Backoff: linearBackoffMs(), Now: baseNow,
 	}); err != nil {
@@ -139,7 +139,7 @@ func testFailSummaryLateFailUnwritten(t *testing.T, d event.Driver, rd ClaimStat
 		t.Fatalf("takeover: %+v", ls2)
 	}
 	// 旧实例迟到的 Fail：静默不生效，摘要与终态时刻不落库。
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: ls1.Envelope.ID, ConsumerType: ls1.ConsumerType, LeaseToken: ls1.LeaseToken,
 		Error: "stale owner boom", RetryLimit: 2,
 		Backoff: linearBackoffMs(), Now: baseNow.Add(2 * time.Minute),

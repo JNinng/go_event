@@ -6,14 +6,22 @@
 
 ### 新特性
 
+- **dead-letter 处置钩子（[ADR 0017](docs/adr/0017-dead-letter-hook.md)）**：新增 Runner 级 `WithDeadLetterHandler(DeadLetterHandler)`，在事件进入 `failed` 终态时实时触发处置回调，同时覆盖显式 `Fail` 耗尽重试（`DeadLetterReasonHandlerFailed`）与租约过期接管耗尽重试（`DeadLetterReasonLeaseExpired`）两条路径。
+  - `ClaimResult` 新增 `TerminalFailedEvents []DeadLetterEvent`（长度与 `TerminalFailed` 一致），各后端（`inmem`、`pgxc`、`postgrec`）在接管置终态时返回完整事件信封与元数据，并统一递增 `claim_count`。
+  - 钩子在独立 goroutine 中以 best-effort 语义执行，不阻塞认领轮询与订阅并发槽位，纳入 `Runner.Stop(ctx)` 优雅等待；内部 recover panic 并记 `slog.Error` 日志，不重试、不影响主链路。终态兜底仍以 `Inspector.FailedEvents` 为准。
 - **分区公平认领（[ADR 0016](docs/adr/0016-partition-fair-claim.md)）**：信封新增可选字段 `PartitionKey`（发布侧 `WithPartitionKey`，事务性入队 `RawEnvelope.PartitionKey` 均可设置），认领拾取由全局 position FIFO 改为按（分区内位次, position）升序交错——同类型内单一业务键的大量慢任务不再挤占其他键。
   - 位次在「同区未终态、未取代的本身份在途（活跃租约 / 退避中）与可认领行」中按 position 计数：洪泛键的在途工作使其后继行退位，其他键队首（rank-1）优先进入有限批次（max-min 公平）；其他键排空后洪泛键照常占满并发——单区独占积压时吞吐不降。
   - 空串（缺省）= 未设置，各行独立成区、行为与 position FIFO 完全一致（退化等价，不设键零回归）；分区键与事件 ID、合并键正交，可与合并投递、延迟投递组合。
   - 边界：位次只计可认领与在途行——退避中的前驱不阻塞同区后继（分区公平不是分区串行，「每键串行」属分区单飞、不做）；批次成员构成遵循交错、批次内返回顺序不承诺；广播消费不使用（Fetch 不做交错，水位语义不变）。
   - Postgres 后端（pgxc / postgrec）为版本计划 v5 加列 `event.partition_key`（expand-only、不建索引，升级随部署隐式发生；混合版本下旧二进制按 position FIFO 消费）；inmem 同形实现；新增契约套件 `eventtest.RunPartitionFairnessSuite`（退化等价、洪泛键不挤占、交错排空序、单区独占占满限额、无键行各自成区、资格边界、退避不阻塞同区后继、信封透传、接管计数不变）。
 
+### 破坏性变更与兼容期
+
+- **`Driver.Fail` 返回值由 `error` 变更为 `(FailResult, error)`**（v0.x 允许破坏性变更，ADR 0017）：`FailResult.TerminalFailed` 仅在本次属主 CAS 命中并使行翻转至 `failed` 终态时为 `true`，用于消除迟到 `Fail` 的误报；自定义 `Driver` 实现与直接调用 `Driver.Fail` 的代码需适配新返回签名。
+
 ### 文档
 
+- 新增 [ADR 0017](docs/adr/0017-dead-letter-hook.md)：dead-letter 处置钩子的语义与契约决策记录。
 - 新增 [ADR 0016](docs/adr/0016-partition-fair-claim.md)：分区公平认领的语义口径决策记录（位次定义含在途工作的关键取舍、两段化拾取与竞态守卫、schema v5、成本口径与已否决备选——每轮固定配额 / 跨轮轮转游标 / 分区单飞）。
 - design.md（§5.3 分区公平拾取、§5.4 两级公平正交、§6 能力面表格「分区公平」行、§9.3 已落地条目）、api.md（信封字段、`WithPartitionKey`、Claim 拾取顺序契约、套件签名）、usage.md（信封字段、发布语义配方与示例、选项速查、运维成本口径）、根 README 与双后端 README 能力边界表同步。
 

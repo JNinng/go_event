@@ -515,8 +515,12 @@ RabbitMQ、Kafka 排除）见 [ADR 0005](adr/0005-backend-capability-boundary.md
   来源观测（`<scope>.admin.replay` 与 `<scope>.admin.replay.duration`
   指标 + slog 审计日志 + Observer 事件，
   均为旁路）、错误可判别（`ErrAdminLockTimeout` / 迁移面哨兵 / 连接
-  故障分列，执行故障不折叠为 ok=false）。剩余项仍在规划：dead-letter
-  处置钩子、存量消费者身份的重命名迁移（§5.1）。失败信息留存
+  故障分列，执行故障不折叠为 ok=false）。dead-letter 处置钩子已落地
+  （[ADR 0017](adr/0017-dead-letter-hook.md)）：`Driver.Fail` 返回
+  `FailResult`、`ClaimResult` 携带 `TerminalFailedEvents`，`Runner` 通过
+  `WithDeadLetterHandler` 在显式 `Fail` 终态与租约过期接管终态两条路径上以
+  独立 goroutine、best-effort 语义触发处置钩子并纳入 `Stop` 优雅等待。
+  剩余项仍在规划：存量消费者身份的重命名迁移（§5.1）。失败信息留存
   （最后错误摘要与终态时刻）已落地（§5.3、
   [ADR 0009](adr/0009-error-summary-persistence.md)），是 Inspector 查询
   与重放的数据源。迁移侧无台账，不需要 reset/stamp 入口；schema 异常经

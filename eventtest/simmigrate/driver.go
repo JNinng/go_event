@@ -118,9 +118,9 @@ func (d *driver) Complete(ctx context.Context, c event.CompleteRequest) error {
 	return d.inner.Complete(ctx, c)
 }
 
-func (d *driver) Fail(ctx context.Context, f event.FailRequest) error {
+func (d *driver) Fail(ctx context.Context, f event.FailRequest) (event.FailResult, error) {
 	if err := d.ready(ctx); err != nil {
-		return err
+		return event.FailResult{}, err
 	}
 	return d.inner.Fail(ctx, f)
 }

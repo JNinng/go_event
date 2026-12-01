@@ -533,7 +533,7 @@ func testClaimOverLimitSlot(t *testing.T, d event.Driver) {
 	}
 	fail := func(lease event.Lease, now time.Time) {
 		t.Helper()
-		if err := d.Fail(t.Context(), event.FailRequest{
+		if _, err := d.Fail(t.Context(), event.FailRequest{
 			EventID: lease.Envelope.ID, ConsumerType: "os", LeaseToken: lease.LeaseToken,
 			RetryLimit: retryLimit, Backoff: linearBackoffMs(), Now: now,
 		}); err != nil {
@@ -611,7 +611,7 @@ func testFailRetryReclaimNotTakeover(t *testing.T, d event.Driver) {
 	if len(ls) != 1 {
 		t.Fatalf("first claim: %+v", ls)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "fr1", ConsumerType: "fr", LeaseToken: ls[0].LeaseToken,
 		RetryLimit: 5, Backoff: linearBackoffMs(), Now: baseNow,
 	}); err != nil {
@@ -641,7 +641,7 @@ func testRetryingOverLimitRowNoTerminalOnClaim(t *testing.T, d event.Driver) {
 	if len(ls) != 1 {
 		t.Fatalf("first claim: %+v", ls)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "rn1", ConsumerType: "rn", LeaseToken: ls[0].LeaseToken,
 		RetryLimit: 5, Backoff: linearBackoffMs(), Now: baseNow,
 	}); err != nil {
@@ -692,7 +692,7 @@ func testMixedBatchClaimCounts(t *testing.T, d event.Driver) {
 		t.Fatalf("want mb2/mb3 claimed, got %+v", ls)
 	}
 	// mb3 显式 Fail（retrying，count=1）；mb2 保持活跃直至过期。
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: mb3.Envelope.ID, ConsumerType: "mb", LeaseToken: mb3.LeaseToken,
 		RetryLimit: 5, Backoff: linearBackoffMs(), Now: baseNow,
 	}); err != nil {
@@ -750,7 +750,7 @@ func testClaimSkipTerminal(t *testing.T, d event.Driver) {
 
 	// failed：fail 到达 RetryLimit → 终态。
 	failLease := ls[1]
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: failLease.Envelope.ID, ConsumerType: "term",
 		LeaseToken: failLease.LeaseToken,
 		RetryLimit: 1, Backoff: linearBackoffMs(),
@@ -899,7 +899,7 @@ func testLateComplete(t *testing.T, d event.Driver) {
 	// 新属主仍持有租约，事件未被旧 Complete 置 done：新属主 Fail 成功
 	// （Fail 的 CAS 要求行仍为 active：若已被置 done，Fail 静默不命中，
 	// 末尾重新认领断言即失败）。
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "lc1", ConsumerType: "lc", LeaseToken: ls2[0].LeaseToken,
 		RetryLimit: 5, Backoff: linearBackoffMs(),
 		Now: baseNow.Add(2 * time.Minute).Add(30 * time.Second),
@@ -928,7 +928,7 @@ func testLateFail(t *testing.T, d event.Driver) {
 		t.Fatalf("takeover: %+v", ls2)
 	}
 	// 旧实例迟到的 Fail：静默不生效、不递增。
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "lf1", ConsumerType: "lf", LeaseToken: ls1[0].LeaseToken,
 		RetryLimit: 5, Backoff: linearBackoffMs(),
 		Now: baseNow.Add(2 * time.Minute).Add(30 * time.Second),
@@ -954,7 +954,7 @@ func testFailBackoff(t *testing.T, d event.Driver) {
 		t.Fatalf("claim: %+v", ls)
 	}
 	// 首次失败（attempt=1）→ 线性退避 1h。
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "bk1", ConsumerType: "bk", LeaseToken: ls[0].LeaseToken,
 		RetryLimit: 5, Backoff: event.LinearBackoff(time.Hour, time.Hour),
 		Now: baseNow,
@@ -985,7 +985,7 @@ func testFailRetryLimit(t *testing.T, d event.Driver) {
 	if len(ls) != 1 {
 		t.Fatalf("claim 1: %+v", ls)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "rl1", ConsumerType: "rl", LeaseToken: ls[0].LeaseToken,
 		RetryLimit: 2, Backoff: backoff, Now: baseNow,
 	}); err != nil {
@@ -997,7 +997,7 @@ func testFailRetryLimit(t *testing.T, d event.Driver) {
 	if len(ls2) != 1 || ls2[0].Attempts != 2 {
 		t.Fatalf("claim 2: %+v", ls2)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "rl1", ConsumerType: "rl", LeaseToken: ls2[0].LeaseToken,
 		RetryLimit: 2, Backoff: backoff, Now: baseNow.Add(time.Second),
 	}); err != nil {

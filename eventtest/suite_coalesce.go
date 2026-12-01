@@ -236,7 +236,7 @@ func testCoalesceRetryingNotSuperseded(t *testing.T, newDriver func(*testing.T) 
 	if len(ls) != 1 || ls[0].Envelope.ID != "rt-1" {
 		t.Fatalf("claim = %+v, want exactly rt-1", ls)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "rt-1", ConsumerType: "c1", LeaseToken: ls[0].LeaseToken,
 		Error: "transient", RetryLimit: 5,
 		Backoff: event.LinearBackoff(time.Minute, time.Hour), Now: now,
@@ -291,7 +291,7 @@ func testCoalesceTerminalFailedNotSuperseded(t *testing.T, newDriver func(*testi
 	if len(ls) != 1 || ls[0].Envelope.ID != "tf-1" {
 		t.Fatalf("claim = %+v, want exactly tf-1", ls)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "tf-1", ConsumerType: "c1", LeaseToken: ls[0].LeaseToken,
 		Error: "boom", RetryLimit: 1, Backoff: event.LinearBackoff(time.Second, time.Second), Now: now,
 	}); err != nil {

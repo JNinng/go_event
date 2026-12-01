@@ -22,9 +22,10 @@ type Runner struct {
 	wake         *LocalWake
 	logger       *slog.Logger
 
-	mp    metric.MeterProvider // 选项注入值；nil = 未注入（构造期全局兜底）
-	scope string
-	obs   Observer
+	mp         metric.MeterProvider // 选项注入值；nil = 未注入（构造期全局兜底）
+	scope      string
+	obs        Observer
+	deadLetter DeadLetterHandler
 
 	metrics *runnerMetrics // 构造期从快照 provider 派生
 	hub     observerHub
@@ -90,6 +91,20 @@ func (o loggerOption) applyRunner(r *Runner) { r.logger = o.l }
 
 // WithLogger 注入 slog Logger（缺省 slog.Default()）。
 func WithLogger(l *slog.Logger) RunnerOption { return loggerOption{l} }
+
+// DeadLetterHandler 事件进入 failed 终态时的处置钩子（design.md §9.2）。
+// 钩子在独立 goroutine 中以 best-effort 语义执行（与落库非同一事务，不阻塞
+// 认领轮询与订阅并发槽位，纳入 Runner.Stop 优雅等待）；返回错误或 panic 仅记
+// 日志、不重试。终态兜底仍以 Inspector.FailedEvents 为准。
+type DeadLetterHandler func(ctx context.Context, e DeadLetterEvent) error
+
+type deadLetterOption struct{ h DeadLetterHandler }
+
+func (o deadLetterOption) applyRunner(r *Runner) { r.deadLetter = o.h }
+
+// WithDeadLetterHandler 注册 Runner 级 dead-letter 处置钩子，覆盖所有认领订阅的
+// 显式 Fail 终态（handler_failed）与租约过期接管终态（lease_expired）。
+func WithDeadLetterHandler(h DeadLetterHandler) RunnerOption { return deadLetterOption{h} }
 
 // SubscribeOption 广播与认领均可用的订阅选项。
 type SubscribeOption func(*subscribeConfig)
@@ -556,6 +571,9 @@ func (r *Runner) pollClaim(ctx context.Context, s *subscription) {
 			r.metrics.claimTerminalFailed.Add(ctx, int64(result.TerminalFailed), cAttrs)
 		}
 	}
+	for _, dl := range result.TerminalFailedEvents {
+		r.dispatchDeadLetter(context.WithoutCancel(ctx), dl)
+	}
 	for _, lease := range result.Leases {
 		gAttrs := metric.WithAttributes(
 			attribute.String(attrEvent, s.typ),
@@ -642,7 +660,8 @@ func (r *Runner) processClaim(ctx context.Context, s *subscription, lease Lease)
 		r.logger.Warn("event: claim handler failed",
 			append([]any{"type", s.typ, "consumer", s.consumerType, "event_id",
 				lease.Envelope.ID, "attempts", lease.Attempts}, logErrAttrs(err)...)...)
-		if ferr := r.drv.Fail(tctx, FailRequest{
+		failedAt := time.Now()
+		fres, ferr := r.drv.Fail(tctx, FailRequest{
 			EventID:      lease.Envelope.ID,
 			ConsumerType: lease.ConsumerType,
 			LeaseToken:   lease.LeaseToken,
@@ -651,14 +670,28 @@ func (r *Runner) processClaim(ctx context.Context, s *subscription, lease Lease)
 			Error:      err.Error(),
 			RetryLimit: s.retryLimit,
 			Backoff:    s.backoff,
-			Now:        time.Now(),
-		}); ferr != nil {
+			Now:        failedAt,
+		})
+		if ferr != nil {
 			r.metrics.fail.Add(tctx, 1, resultAttrs(resultError))
 			r.logger.Error("event: fail recording failed",
 				append([]any{"event_id", lease.Envelope.ID}, logErrAttrs(ferr)...)...)
 			return
 		}
 		r.metrics.fail.Add(tctx, 1, resultAttrs(resultOK))
+		if fres.TerminalFailed {
+			dlEnv := lease.Envelope
+			dlEnv.Attempts = 0
+			dlEnv.LastAttempt = false
+			r.dispatchDeadLetter(tctx, DeadLetterEvent{
+				Envelope:     dlEnv,
+				ConsumerType: lease.ConsumerType,
+				Reason:       DeadLetterReasonHandlerFailed,
+				Attempts:     lease.Attempts,
+				LastError:    SanitizeErrorSummary(err.Error()),
+				FailedAt:     failedAt,
+			})
+		}
 		return
 	}
 	if cerr := r.drv.Complete(tctx, CompleteRequest{
@@ -737,6 +770,33 @@ func callHandler(h func(context.Context, RawEnvelope) error,
 		}
 	}()
 	return h(ctx, raw)
+}
+
+// dispatchDeadLetter 在独立 goroutine 中以 best-effort 语义执行 dead-letter
+// 处置钩子，纳入 Runner.wg 受 Stop(ctx) 优雅等待。
+func (r *Runner) dispatchDeadLetter(ctx context.Context, e DeadLetterEvent) {
+	if r.deadLetter == nil {
+		return
+	}
+	r.wg.Add(1)
+	go func() {
+		defer r.wg.Done()
+		if err := callDeadLetterHandler(r.deadLetter, ctx, e); err != nil {
+			r.logger.Error("event: dead-letter handler failed",
+				append([]any{"type", e.Envelope.Type, "consumer", e.ConsumerType,
+					"event_id", e.Envelope.ID, "reason", string(e.Reason),
+					"attempts", e.Attempts}, logErrAttrs(err)...)...)
+		}
+	}()
+}
+
+func callDeadLetterHandler(h DeadLetterHandler, ctx context.Context, e DeadLetterEvent) (err error) {
+	defer func() {
+		if p := recover(); p != nil {
+			err = handlerPanicError{value: p}
+		}
+	}()
+	return h(ctx, e)
 }
 
 func maxOr(n, d int) int {

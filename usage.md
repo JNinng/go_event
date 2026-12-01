@@ -202,7 +202,7 @@ type Driver interface {
     Claim(ctx context.Context, q ClaimQuery) (ClaimResult, error)
     Heartbeat(ctx context.Context, h HeartbeatRequest) error
     Complete(ctx context.Context, c CompleteRequest) error
-    Fail(ctx context.Context, f FailRequest) error
+    Fail(ctx context.Context, f FailRequest) (FailResult, error)
 }
 ```
 
@@ -544,7 +544,7 @@ _ = job.SubscribeClaim(run, func(ctx context.Context, e event.Envelope[Job]) err
 
 - `Attempts` 含本次：新认领为「已失败次数 + 1」，接管认领在先前基础上递增。
 - `LastAttempt` 由 core 按订阅级 `RetryLimit` 计算：`Attempts >= RetryLimit` 时为 true（即本次是最后一次尝试）；用 `>=` 判定以防御多实例间的订阅配置差异。
-- 边界：最后一次尝试的租约可能未被真正执行（进程崩溃/停机、或 handler 超 `MaxProcessing` 被接管）；此后接管会在认领时直接置 `failed`、不再补发租约，因此 handler 不得假设 `LastAttempt` 必然出现。它只用于观测与幂等辅助，不能替代业务终态处理（当前版本不提供终态回调）。
+- 边界：最后一次尝试的租约可能未被真正执行（进程崩溃/停机、或 handler 超 `MaxProcessing` 被接管）；此后接管会在认领时直接置 `failed`、不再补发租约，因此 handler 不得假设 `LastAttempt` 必然出现。它只用于观测与幂等辅助，不能替代业务终态处理；如需在事件进入 `failed` 终态时执行实时告警或外部 DLQ 转发，可在 `NewRunner` 上注册 `WithDeadLetterHandler`（同时覆盖显式 `Fail` 终态 `handler_failed` 与过期接管终态 `lease_expired`，best-effort 语义，终态兜底仍以 `Inspector.FailedEvents` 为准，见 [ADR 0017](docs/adr/0017-dead-letter-hook.md)）。
 - 广播订阅恒为 `0` / `false`。
 - **`Attempts > 1` 不能当作接管计数**：它混合了显式 Fail 重试与过期租约接管两种来源；接管专属的事实由 `Driver.Claim` 随轮返回的 `ClaimResult` 承载（`Takeovers` 只计接管过期租约的发放、含终态接管；`TerminalFailed` 单独统计认领直接置 failed 的数量），经 `<scope>.claim.takeover` / `.terminal_failed` 指标与 `ObserverV4.OnClaim` 事件可见（ADR 0011）。
 
@@ -876,6 +876,7 @@ func TestMyBackendRetention(t *testing.T) {
 | `WithMeterProvider(mp)` | 指标 provider（[§13](#13-可观测otel--slog)） | 构造期快照 `otel.GetMeterProvider()` |
 | `WithScopeName(s)` | 指标 scope 与名前缀 | `go_event` |
 | `WithObserver(o)` | 类型化观测旁路 | 无 |
+| `WithDeadLetterHandler(h)` | 终态（`failed`）处置钩子（ADR 0017） | 无 |
 
 ### 10.3 订阅
 

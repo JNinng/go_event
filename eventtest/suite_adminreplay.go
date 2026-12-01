@@ -174,7 +174,7 @@ func testAdminReplayFailCycle(t *testing.T, d event.Driver, admin event.Admin, r
 	if len(ls) != 1 || ls[0].Attempts != 1 {
 		t.Fatalf("claim after replay = %+v, want single lease with Attempts 1", ls)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "ar-c1", ConsumerType: "arc", LeaseToken: ls[0].LeaseToken,
 		Error: "boom again", RetryLimit: 2, Backoff: linearBackoffMs(), Now: replayAt,
 	}); err != nil {
@@ -184,7 +184,7 @@ func testAdminReplayFailCycle(t *testing.T, d event.Driver, admin event.Admin, r
 	if len(ls) != 1 || ls[0].Attempts != 2 {
 		t.Fatalf("claim after first fail = %+v, want single lease with Attempts 2", ls)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "ar-c1", ConsumerType: "arc", LeaseToken: ls[0].LeaseToken,
 		Error: "boom again", RetryLimit: 2, Backoff: linearBackoffMs(), Now: replayAt.Add(time.Minute),
 	}); err != nil {
@@ -277,7 +277,7 @@ func testAdminReplayRetryingNoEffect(t *testing.T, d event.Driver, admin event.A
 	appendEvent(t, d, "ar-r1", typ, "1", nil)
 	ls := terminalClaim(t, d, typ, "arr")
 	// 非终态 Fail（RetryLimit=5）：retrying，退避 1 分钟后才能再认领。
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: "ar-r1", ConsumerType: "arr", LeaseToken: ls.LeaseToken,
 		Error: "transient boom", RetryLimit: 5,
 		Backoff: event.LinearBackoff(time.Minute, time.Hour), Now: baseNow,

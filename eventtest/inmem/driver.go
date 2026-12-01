@@ -291,6 +291,7 @@ func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult
 	//    终态时刻随置入写入；接管路径没有本次处理错误，不写摘要。置终态
 	//    的下推条件含租约过期，在途行不翻转。
 	terminalFailed := 0
+	var terminalFailedEvents []event.DeadLetterEvent
 	for _, cd := range candidates {
 		if cd.claim == nil || !cd.eligible || cd.claim.status != statusActive {
 			continue
@@ -301,6 +302,13 @@ func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult
 			cd.claim.leaseUntil = q.Now
 			cd.claim.failedAt = q.Now
 			terminalFailed++ // 置终态必经「过期租约接管」路径（下推条件含租约过期）
+			terminalFailedEvents = append(terminalFailedEvents, event.DeadLetterEvent{
+				Envelope:     cd.ev.env,
+				ConsumerType: q.ConsumerType,
+				Reason:       event.DeadLetterReasonLeaseExpired,
+				Attempts:     cd.claim.claimCount,
+				FailedAt:     q.Now,
+			})
 		}
 	}
 
@@ -351,9 +359,10 @@ func (d *Driver) Claim(_ context.Context, q event.ClaimQuery) (event.ClaimResult
 		})
 	}
 	return event.ClaimResult{
-		Leases:         leases,
-		Takeovers:      terminalFailed + grantedTakeovers, // 接管计数覆盖发放与终态两条路径
-		TerminalFailed: terminalFailed,
+		Leases:               leases,
+		Takeovers:            terminalFailed + grantedTakeovers, // 接管计数覆盖发放与终态两条路径
+		TerminalFailed:       terminalFailed,
+		TerminalFailedEvents: terminalFailedEvents,
 	}, nil
 }
 
@@ -386,12 +395,12 @@ func (d *Driver) Complete(_ context.Context, c event.CompleteRequest) error {
 // Fail 记失败：递增计数、退避与终态判定原子完成（ADR 0006）；迟到的 Fail 静默不生效。
 // 仅当本次 Fail 使行进入 failed 终态时写入错误摘要与终态时刻（摘要经
 // event.SanitizeErrorSummary 清洗；空串视为未提供）。
-func (d *Driver) Fail(_ context.Context, f event.FailRequest) error {
+func (d *Driver) Fail(_ context.Context, f event.FailRequest) (event.FailResult, error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	sc, ok := d.claims[claimKey{f.EventID, f.ConsumerType}]
 	if !ok || sc.leaseToken != f.LeaseToken || sc.status != statusActive {
-		return nil // 迟到的 Fail 不递增、不写摘要、不污染新属主状态
+		return event.FailResult{}, nil // 迟到的 Fail 不递增、不写摘要、不污染新属主状态
 	}
 	sc.claimCount++
 	if sc.claimCount >= f.RetryLimit {
@@ -399,12 +408,12 @@ func (d *Driver) Fail(_ context.Context, f event.FailRequest) error {
 		sc.leaseUntil = f.Now
 		sc.lastError = event.SanitizeErrorSummary(f.Error)
 		sc.failedAt = f.Now
-		return nil
+		return event.FailResult{TerminalFailed: true}, nil
 	}
 	sc.status = statusRetrying
 	sc.leaseUntil = f.Now                                      // 立即过期，重认领由退避判据约束
 	sc.nextEligible = f.Now.Add(f.Backoff.Next(sc.claimCount)) // 首次失败 = 1
-	return nil
+	return event.FailResult{}, nil
 }
 
 // ReadClaimState 返回认领行的落库事实（eventtest.ClaimStateReader）：

@@ -118,7 +118,7 @@ func testInspectorStateRetrying(t *testing.T, d event.Driver, insp event.Inspect
 	typ := t.Name()
 	appendEvent(t, d, "is-r1", typ, "1", nil)
 	ls := terminalClaim(t, d, typ, "ir")
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: ls.Envelope.ID, ConsumerType: ls.ConsumerType, LeaseToken: ls.LeaseToken,
 		RetryLimit: 5, Backoff: linearBackoffMs(), Now: baseNow,
 	}); err != nil {
@@ -278,7 +278,7 @@ func inspectMixedFixture(t *testing.T, d event.Driver, typ string) mixedFixture 
 		t.Helper()
 		return leaseByID(t, ls, eventID)
 	}
-	if err := d.Fail(t.Context(), event.FailRequest{
+	if _, err := d.Fail(t.Context(), event.FailRequest{
 		EventID: fx.Retrying, ConsumerType: "im", LeaseToken: lease(fx.Retrying).LeaseToken,
 		RetryLimit: 5, Backoff: linearBackoffMs(), Now: baseNow,
 	}); err != nil {

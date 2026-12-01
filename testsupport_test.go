@@ -116,7 +116,9 @@ func (s *stubDriver) Claim(context.Context, event.ClaimQuery) (event.ClaimResult
 
 func (s *stubDriver) Heartbeat(context.Context, event.HeartbeatRequest) error { return nil }
 func (s *stubDriver) Complete(context.Context, event.CompleteRequest) error   { return nil }
-func (s *stubDriver) Fail(context.Context, event.FailRequest) error           { return nil }
+func (s *stubDriver) Fail(context.Context, event.FailRequest) (event.FailResult, error) {
+	return event.FailResult{}, nil
+}
 
 // appended 快照已追加信封。
 func (s *stubDriver) appended() []event.RawEnvelope {

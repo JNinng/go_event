@@ -146,7 +146,7 @@ func exerciseDML(t *testing.T, drv event.Driver, typ, prefix string) {
 	if len(claim.Leases) == 0 {
 		t.Fatal("second claim returned no leases")
 	}
-	if err := drv.Fail(ctx, event.FailRequest{
+	if _, err := drv.Fail(ctx, event.FailRequest{
 		EventID: claim.Leases[0].Envelope.ID, ConsumerType: claim.Leases[0].ConsumerType,
 		LeaseToken: claim.Leases[0].LeaseToken, RetryLimit: 1,
 		Backoff: event.LinearBackoff(time.Second, time.Second), Now: now,
