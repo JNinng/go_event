@@ -565,7 +565,13 @@ RabbitMQ、Kafka 排除）见 [ADR 0005](adr/0005-backend-capability-boundary.md
   推送投递（DeliverySource）仍为规划项；outbox
   （TransactionalAppender）已提前落地（§9.2）。
 - **事件链**：correlation\_id / causation\_id 贯穿，追踪一条业务链上的事件族。
-- **批量认领**：一次抢多条，降低高吞吐下的 DB 往返。
+- **批量认领**：已落地——`Driver.Claim` 以 `ClaimQuery.Limit` 原生支持单事务
+  一次抢多条，`Runner` 认领每轮按 `min(WithFetchLimit, 空闲并发槽位)` 批量
+  认领（§5.4、§9.1）；契约套件 `RunSuite` 钉死多轮分批耗尽、并发互斥、混合
+  批次计数与非正限额边界。不提供超越并发槽位的本地预取缓冲（避免未派发租约
+  空转过期、破坏优雅停机与 ADR 0014 合并投递取代窗口 / ADR 0016 分区公平）；
+  若未来确有高吞吐降 DB 往返或批量写下游需求，稳态低水位合批、批量心跳或批量
+  消费 Handler 作为独立能力另行评估。
 - **限流/背压**：按类型限速，防止下游过载。
 - **分区公平调度**：已落地——见 §6 表格「分区公平」行与 §5.3、
   [ADR 0016](adr/0016-partition-fair-claim.md)。信封可选字段

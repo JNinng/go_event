@@ -55,6 +55,8 @@ func RunSuite(t *testing.T, d event.Driver) {
 	t.Run("RetryingOverLimitRow_ClaimResult_NoTerminalOnClaim", func(t *testing.T) { testRetryingOverLimitRowNoTerminalOnClaim(t, d) })
 	t.Run("MixedBatch_ClaimResult_CountsSumAndReconcile", func(t *testing.T) { testMixedBatchClaimCounts(t, d) })
 	t.Run("SmallLimit_Claim_CapsBatch", func(t *testing.T) { testClaimLimit(t, d) })
+	t.Run("BatchLimit_Claim_DrainsAcrossRoundsWithDistinctLeases", func(t *testing.T) { testClaimBatchLimit(t, d) })
+	t.Run("NonPositiveLimit_Claim_GrantsNone", func(t *testing.T) { testClaimNonPositiveLimit(t, d) })
 	t.Run("TerminalRows_Claim_Skipped", func(t *testing.T) { testClaimSkipTerminal(t, d) })
 	t.Run("NewConsumerType_Claim_ReplaysHistory", func(t *testing.T) { testNewConsumerReplays(t, d) })
 	t.Run("MatchingToken_Heartbeat_ExtendsLease", func(t *testing.T) { testHeartbeatExtends(t, d) })

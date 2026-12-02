@@ -344,6 +344,101 @@ func testClaimLimit(t *testing.T, d event.Driver) {
 	}
 }
 
+// 批量认领（Limit > 1）：单次 Claim 一次抢多条，多轮分批耗尽全部可认领行且
+// 每条互异无重发；不足 Limit 返回全部剩余，耗尽后返回空批次。
+func testClaimBatchLimit(t *testing.T, d event.Driver) {
+	typ := t.Name()
+	wantIDs := []string{"cb1", "cb2", "cb3", "cb4", "cb5"}
+	for _, id := range wantIDs {
+		appendEvent(t, d, id, typ, id, nil)
+	}
+
+	first, err := d.Claim(t.Context(), event.ClaimQuery{
+		Type: typ, ConsumerType: "cb", Lease: time.Minute, Limit: 3,
+		RetryLimit: 5, Now: baseNow,
+	})
+	if err != nil {
+		t.Fatalf("first batch claim: %v", err)
+	}
+	if len(first.Leases) != 3 {
+		t.Fatalf("first batch want 3 leases, got %d", len(first.Leases))
+	}
+	if first.Takeovers != 0 || first.TerminalFailed != 0 {
+		t.Fatalf("first fresh batch must not count takeovers/terminal, got %+v", first)
+	}
+
+	second, err := d.Claim(t.Context(), event.ClaimQuery{
+		Type: typ, ConsumerType: "cb", Lease: time.Minute, Limit: 3,
+		RetryLimit: 5, Now: baseNow,
+	})
+	if err != nil {
+		t.Fatalf("second batch claim: %v", err)
+	}
+	if len(second.Leases) != 2 {
+		t.Fatalf("second batch want remaining 2 leases, got %d", len(second.Leases))
+	}
+	if second.Takeovers != 0 || second.TerminalFailed != 0 {
+		t.Fatalf("second fresh batch must not count takeovers/terminal, got %+v", second)
+	}
+
+	third, err := d.Claim(t.Context(), event.ClaimQuery{
+		Type: typ, ConsumerType: "cb", Lease: time.Minute, Limit: 3,
+		RetryLimit: 5, Now: baseNow,
+	})
+	if err != nil {
+		t.Fatalf("third batch claim: %v", err)
+	}
+	if len(third.Leases) != 0 || third.Takeovers != 0 || third.TerminalFailed != 0 {
+		t.Fatalf("exhausted batch want zero result, got %+v", third)
+	}
+
+	all := make([]event.Lease, 0, len(first.Leases)+len(second.Leases))
+	all = append(all, first.Leases...)
+	all = append(all, second.Leases...)
+	seen := make(map[string]int, len(wantIDs))
+	for _, l := range all {
+		if l.LeaseToken == "" {
+			t.Fatalf("lease for %s must have non-empty token", l.Envelope.ID)
+		}
+		if l.Attempts != 1 {
+			t.Fatalf("fresh lease for %s attempts = %d, want 1", l.Envelope.ID, l.Attempts)
+		}
+		seen[l.Envelope.ID]++
+	}
+	if len(seen) != len(wantIDs) {
+		t.Fatalf("claimed unique events = %d, want %d (%v)", len(seen), len(wantIDs), seen)
+	}
+	for _, id := range wantIDs {
+		if seen[id] != 1 {
+			t.Fatalf("event %s claimed %d times across batch rounds, want 1", id, seen[id])
+		}
+	}
+}
+
+// 非正限额（Limit <= 0）边界：不发放租约、零计数，且不消费事件。
+func testClaimNonPositiveLimit(t *testing.T, d event.Driver) {
+	typ := t.Name()
+	appendEvent(t, d, "cn1", typ, "1", nil)
+
+	for _, limit := range []int{0, -1} {
+		res, err := d.Claim(t.Context(), event.ClaimQuery{
+			Type: typ, ConsumerType: "cn", Lease: time.Minute, Limit: limit,
+			RetryLimit: 5, Now: baseNow,
+		})
+		if err != nil {
+			t.Fatalf("claim limit %d: %v", limit, err)
+		}
+		if len(res.Leases) != 0 || res.Takeovers != 0 || res.TerminalFailed != 0 {
+			t.Fatalf("limit %d must grant zero result, got %+v", limit, res)
+		}
+	}
+
+	// 事件仍可被正常认领。
+	if ls := claim(t, d, typ, "cn", time.Minute, baseNow); len(ls) != 1 || ls[0].Envelope.ID != "cn1" {
+		t.Fatalf("event must remain claimable after non-positive limit, got %+v", ls)
+	}
+}
+
 // 认领互斥：租约活跃期间同身份不可再认领（design.md §5.3）。
 func testClaimActiveLeaseRejected(t *testing.T, d event.Driver) {
 	typ := t.Name()

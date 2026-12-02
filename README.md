@@ -185,8 +185,8 @@ TEST_POSTGRES_DSN='postgres://user:pass@localhost:5432/postgres' go test ./...
 - **P0（已实现）**：事件生产、广播消费、认领消费、就近唤醒、Postgres 两个后端、契约测试（覆盖两种消费方式与保留窗口清理）；持久结构迁移三模式（`Create` 缺省 / `Verify` / `None`）、版本化迁移（幂等语句、单一执行路径、无台账，升级随部署隐式发生）、基线接管校验、迁移能力声明与 `RunMigrationSuite`；失败错误摘要落库（`Fail` 扩展，ADR 0009）；`Inspector` 只读查询面（状态 / 分档计数 / failed 分页列表，按能力探测接入）；`Admin` 管理面 failed 手工重放与加固（持迁移互斥锁、CAS 行归属校验、操作来源观测、错误可判别，ADR 0010）；otel 指标 + slog + 类型化 Observer 观测面（ADR 0008）；接管计数（`Claim` 返回 `ClaimResult{Leases, Takeovers, TerminalFailed}`，ADR 0011）；后端组合对象 `Store`（三面同源便利构造，各面与独立构造等价）。
 - **P1（已落地：outbox）**：事务性入队 `TransactionalAppender`（业务事务与事件入队原子提交/回滚；core 不定义接口，pgxc / postgrec / inmem 各提供构造或经组合对象 Store 聚合，ADR 0012——广播位置语义随本项重审定稿：事务内发布下广播投递为尽力而为，认领消费不受影响）。
 - **P1（已落地：延迟事件与跨实例唤醒）**：`WithDeliverAt` / `RawEnvelope.DeliverAt` 延迟投递（Fetch / Claim 下推 `deliver_at <= now`；保留窗口自可投递时刻起算；广播组合的水位越过边界写进文档，ADR 0013）；跨实例推送唤醒由 pgxc `Wake`（LISTEN/NOTIFY，专用连接 + 断线重连，payload 只带 schema 名）桥接 `LocalWake.NotifyAll`，postgrec 退化轮询（ADR 0013）。**P1（已落地：合并投递）**：`WithCoalesceKey` / `RawEnvelope.CoalesceKey` 同键最新一次消费（Append 单条 CTE 原子取代与插入，v1 保守取代范围仅无认领行的待消费前驱；Fetch / Claim 下推排除被取代行，一种机制服务广播与认领；不内建时间窗——去抖经与 `WithDeliverAt` 组合表达；`<scope>.append.supersede` 计数与 Inspector superseded 分档；Postgres 后端 v4 加列，ADR 0014）。**P1（规划）**：无——生产化缺口收尾完成；剩余规划项见 design.md §9.3（管理面查询、真推送投递 DeliverySource）。
-- **P2（已落地：分区公平）**：`WithPartitionKey` 分区公平认领——拾取按（分区内位次, position）交错（max-min 公平、单区独占吞吐不降、无键退化等价），Postgres 后端 v5 加列，ADR 0016。
-- **P2（规划）**：NATS JetStream / RocketMQ / Redis Stream / RabbitMQ 后端、事件链、批量认领、限流背压。
+- **P2（已落地：分区公平、批量认领）**：`WithPartitionKey` 分区公平认领——拾取按（分区内位次, position）交错（max-min 公平、单区独占吞吐不降、无键退化等价），Postgres 后端 v5 加列，ADR 0016；批量认领由 `Driver.Claim`（`Limit`）与 `Runner` 按 `min(WithFetchLimit, 空闲并发槽位)` 一次抢多条覆盖，不预取超出并发槽位的未派发租约（契约套件 `RunSuite` 覆盖多轮分批耗尽与非正限额边界）。
+- **P2（规划）**：NATS JetStream / RocketMQ / Redis Stream / RabbitMQ 后端、事件链、限流背压。
 
 详见 [docs/design.md §9](docs/design.md)。
 
