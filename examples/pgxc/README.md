@@ -24,6 +24,15 @@ POSTGRES_DSN="postgres://user:pass@localhost:5432/mydb?sslmode=disable" go run .
 
 # 如需保留临时 schema 以便查表
 KEEP_SCHEMA=1 go run .
+
+# 仅跑单元测试（无需 PostgreSQL，集成测试自动跳过）
+go test ./...
+
+# 跑全量测试（单元测试 + PostgreSQL 集成测试）
+TEST_POSTGRES_DSN="postgres://postgresql:root@localhost:5432/postgres?sslmode=disable" go test -v -race ./...
+
+# 脱离 go.work 作为独立 module 运行测试
+GOWORK=off TEST_POSTGRES_DSN="postgres://postgresql:root@localhost:5432/postgres?sslmode=disable" go test -race ./...
 ```
 
 ## 演示内容一览
@@ -34,7 +43,8 @@ KEEP_SCHEMA=1 go run .
 | 2-3. 发布订阅与 Runner | `demo_pubsub.go` | `Declare[T]`、`NoPayload`、`NewJSONCodec`/`Codec`、`NewPublisher`（全部选项）、`Publish`/`ev.Publish`/`PublishNoPayload`、`WithEventID`（幂等 + `ErrEmptyEventID`）、`WithMetadata`、`NewRunner`（全部选项）、`SubscribeBroadcast`/`SubscribeClaim`（2×2 组合、多身份、全部 `SubscribeOption`、`LinearBackoff`/`ExponentialBackoff`）、`NewLocalWake`/`NotifyAll`、`pgxc.NewWake`/`Bind`/`Close`、动态订阅、`Start`/`Stop`/`Run`、`ErrNotClaimSubscription`/`ErrIdentityMissing`/`ErrRunnerStopped` |
 | 4. 延迟与合并投递 | `demo_delivery_semantics.go` | `WithDeliverAt`、`WithCoalesceKey`（及去抖组合） |
 | 5. 分区公平认领 | `demo_delivery_semantics.go` | `WithPartitionKey`（热键积压下的跨分区交错认领） |
-| 6. 事务性 Outbox | `demo_delivery_semantics.go` | `TransactionalAppender.AppendTx`（`pgx.Tx` 事务回滚与提交） |
-| 7. Inspector、Admin 与 Dead-Letter | `demo_ops.go` | `Inspector.ClaimState`/`CountStates`/`FailedEvents`（`FailedQuery`、`ClaimStatus`）、`Admin.ReplayFailed`、`AdminReplay*` 枚举、`WithAdminLockWait` + `ErrAdminLockTimeout`、`WithDeadLetterHandler`/`DeadLetterEvent`/`FailResult` |
-| 8. 底层 Driver 原语 | `demo_ops.go` | `Driver.Append`（`AppendResult`）、`HeadPosition`、`Fetch`、`Claim`（`ClaimResult`/`Lease`）、`Heartbeat`、`Fail`、`Complete`、`SanitizeErrorSummary`、`MaxErrorSummaryBytes` |
-| 9. 可观测汇总 | `demo_ops.go` | OpenTelemetry `MeterProvider` 指标采集（`go_event.*` / `pgxc.*`）与 `Observer`/`ObserverV2`/`ObserverV3`/`ObserverV4` 全回调 |
+| 6. 批量认领 | `demo_delivery_semantics.go` | `Driver.Claim`（`Limit > 1` 多轮分批耗尽、`Limit <= 0` 边界）、`Runner` 按 `min(WithFetchLimit, 空闲并发槽位)` 批量认领 |
+| 7. 事务性 Outbox | `demo_delivery_semantics.go` | `TransactionalAppender.AppendTx`（`pgx.Tx` 事务回滚与提交） |
+| 8. Inspector、Admin 与 Dead-Letter | `demo_ops.go` | `Inspector.ClaimState`/`CountStates`/`FailedEvents`（`FailedQuery`、`ClaimStatus`）、`Admin.ReplayFailed`、`AdminReplay*` 枚举、`WithAdminLockWait` + `ErrAdminLockTimeout`、`WithDeadLetterHandler`/`DeadLetterEvent`/`FailResult` |
+| 9. 底层 Driver 原语 | `demo_ops.go` | `Driver.Append`（`AppendResult`）、`HeadPosition`、`Fetch`、`Claim`（`ClaimResult`/`Lease`）、`Heartbeat`、`Fail`、`Complete`、`SanitizeErrorSummary`、`MaxErrorSummaryBytes` |
+| 10. 可观测汇总 | `demo_ops.go` | OpenTelemetry `MeterProvider` 指标采集（`go_event.*` / `pgxc.*`）与 `Observer`/`ObserverV2`/`ObserverV3`/`ObserverV4` 全回调 |

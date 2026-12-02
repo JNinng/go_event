@@ -33,7 +33,7 @@ func demoInspectorAndAdmin(
 	mp metric.MeterProvider,
 	obs event.Observer,
 ) error {
-	section("7. 查询面 Inspector 与管理写面 Admin（含锁超时实测）")
+	section("8. 查询面 Inspector 与管理写面 Admin（含锁超时实测）")
 
 	now := time.Now()
 	const consumer = "billing-worker"
@@ -217,7 +217,7 @@ func demoInspectorAndAdmin(
 //   - 租约过期接管（Takeovers 计数）+ Complete（CompleteRequest）
 //   - SanitizeErrorSummary / MaxErrorSummaryBytes
 func demoLowLevelDriver(ctx context.Context, drv event.Driver) error {
-	section("8. 底层 Driver 原子原语与错误摘要清洗")
+	section("9. 底层 Driver 原子原语与错误摘要清洗")
 
 	t0 := time.Now()
 	const consumer = "raw-driver-worker"
@@ -284,7 +284,7 @@ func demoLowLevelDriver(ctx context.Context, drv event.Driver) error {
 	fmt.Printf("[Driver.Claim 首认] leases=%d takeovers=%d terminalFailed=%d attempts=%d\n",
 		len(claim1.Leases), claim1.Takeovers, claim1.TerminalFailed, lease1.Attempts)
 
-	// Heartbeat 续租 1s（至 t0+2s）
+	// Heartbeat 续租 1s（Now=t0+500ms，租约延至 t0+1.5s）
 	if err := drv.Heartbeat(ctx, event.HeartbeatRequest{
 		EventID:      lease1.Envelope.ID,
 		ConsumerType: consumer,
@@ -354,7 +354,7 @@ func demoLowLevelDriver(ctx context.Context, drv event.Driver) error {
 
 // demoObservabilitySummary 收集并打印本次运行的全部 OpenTelemetry 指标与 ObserverV4 统计。
 func demoObservabilitySummary(ctx context.Context, reader *sdkmetric.ManualReader, obs *demoObserver) error {
-	section("9. 可观测汇总（OpenTelemetry 指标 + ObserverV4）")
+	section("10. 可观测汇总（OpenTelemetry 指标 + ObserverV4）")
 
 	fmt.Printf("[ObserverV4] %s（claim_rounds 仅计成功轮；go_event.claim 指标另含停机 canceled 轮）\n", obs.summary())
 

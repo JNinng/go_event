@@ -75,7 +75,13 @@ func demoDelayedAndCoalescing(
 		return err
 	}
 
-	got := <-received
+	var got event.Envelope[IndexRebuild]
+	select {
+	case got = <-received:
+	case <-ctx.Done():
+		_ = runner.Stop(context.WithoutCancel(ctx))
+		return ctx.Err()
+	}
 	waited := time.Since(publishedAt)
 	fmt.Printf("[合并+延迟消费] 仅收到最新事件 id=%s version=%d coalesceKey=%q deliverAt=%s 实际等待=%s\n",
 		got.ID, got.Payload.Version, got.CoalesceKey,
@@ -177,11 +183,122 @@ func demoPartitionFairness(
 	if err := runner.Start(ctx); err != nil {
 		return err
 	}
-	<-allDone
+	select {
+	case <-allDone:
+	case <-ctx.Done():
+		_ = runner.Stop(context.WithoutCancel(ctx))
+		return ctx.Err()
+	}
 	if err := runner.Stop(ctx); err != nil {
 		return err
 	}
 	fmt.Printf("[分区公平剩余排空] 单区独占继续满额消费（并发完成顺序非确定）: %v\n", rest)
+	return nil
+}
+
+// demoBatchClaim 演示：
+//   - 底层 Driver.Claim(Limit > 1) 单事务一次抢多条、多轮分批耗尽，以及 Limit <= 0 零发放边界
+//   - Runner 认领每轮以 min(WithFetchLimit, 空闲并发槽位) 发起批量认领（不预取超出并发槽位的租约）
+func demoBatchClaim(
+	ctx context.Context,
+	store *pgxc.Store,
+	logger *slog.Logger,
+	mp metric.MeterProvider,
+	obs event.Observer,
+) error {
+	section("6. 批量认领（Driver.Claim Limit 分批 + Runner 并发槽位批认领）")
+
+	now := time.Now()
+	const driverConsumer = "batch-driver-worker"
+	for i := 1; i <= 5; i++ {
+		if _, err := store.Driver.Append(ctx, event.RawEnvelope{
+			ID:         fmt.Sprintf("job.batch:drv-%d", i),
+			Type:       batchJob.Name,
+			Payload:    []byte(fmt.Sprintf(`{"doc_id":"drv-%d","seq":%d}`, i, i)),
+			OccurredAt: now,
+		}); err != nil {
+			return err
+		}
+	}
+
+	// 6.1 Limit <= 0 边界：不发放租约、不消费事件
+	zeroRes, err := store.Driver.Claim(ctx, event.ClaimQuery{
+		Type: batchJob.Name, ConsumerType: driverConsumer,
+		Lease: 10 * time.Second, Limit: 0, RetryLimit: 3, Now: now,
+	})
+	if err != nil {
+		return err
+	}
+	if len(zeroRes.Leases) != 0 {
+		return fmt.Errorf("limit 0 granted %d leases, want 0", len(zeroRes.Leases))
+	}
+
+	// 6.2 Limit=3 多轮分批耗尽 5 条（首轮 3 条 + 次轮 2 条 + 末轮 0 条）
+	var batchSizes []int
+	seen := make(map[string]struct{}, 5)
+	for range 3 {
+		res, err := store.Driver.Claim(ctx, event.ClaimQuery{
+			Type: batchJob.Name, ConsumerType: driverConsumer,
+			Lease: 10 * time.Second, Limit: 3, RetryLimit: 3, Now: now,
+		})
+		if err != nil {
+			return err
+		}
+		batchSizes = append(batchSizes, len(res.Leases))
+		for _, l := range res.Leases {
+			seen[l.Envelope.ID] = struct{}{}
+			if err := store.Driver.Complete(ctx, event.CompleteRequest{
+				EventID: l.Envelope.ID, ConsumerType: l.ConsumerType,
+				LeaseToken: l.LeaseToken, Now: now,
+			}); err != nil {
+				return err
+			}
+		}
+	}
+	if len(seen) != 5 || batchSizes[0] != 3 || batchSizes[1] != 2 || batchSizes[2] != 0 {
+		return fmt.Errorf("unexpected driver batch drain: sizes=%v unique=%d", batchSizes, len(seen))
+	}
+	fmt.Printf("[Driver.Claim 批量认领] Limit=3 分批耗尽 5 条: 各轮条数=%v, 互异总数=%d\n", batchSizes, len(seen))
+
+	// 6.3 Runner 并发批量认领：使用独立消费者身份，Concurrency=3、FetchLimit=10，
+	//     首轮空闲槽位=3 时一次抢 3 条并行处理，随后槽位释放补领剩余 2 条。
+	const runnerConsumer = "batch-runner-worker"
+	var mu sync.Mutex
+	var processed int
+	allDone := make(chan struct{})
+	runner := event.NewRunner(store.Driver,
+		event.WithIdentity(runnerConsumer),
+		event.WithPollInterval(50*time.Millisecond),
+		event.WithLogger(logger),
+		event.WithMeterProvider(mp),
+		event.WithScopeName("go_event"),
+		event.WithObserver(obs),
+	)
+	if err := batchJob.SubscribeClaim(runner, func(ctx context.Context, e event.Envelope[VectorizeTask]) error {
+		mu.Lock()
+		processed++
+		done := processed == 5
+		mu.Unlock()
+		if done {
+			close(allDone)
+		}
+		return nil
+	}, event.WithConcurrency(3), event.WithFetchLimit(10)); err != nil {
+		return err
+	}
+	if err := runner.Start(ctx); err != nil {
+		return err
+	}
+	select {
+	case <-allDone:
+	case <-ctx.Done():
+		_ = runner.Stop(context.WithoutCancel(ctx))
+		return ctx.Err()
+	}
+	if err := runner.Stop(ctx); err != nil {
+		return err
+	}
+	fmt.Printf("[Runner 批量认领] identity=%s Concurrency=3 FetchLimit=10 共完成 %d 条\n", runnerConsumer, processed)
 	return nil
 }
 
@@ -194,7 +311,7 @@ func demoTransactionalOutbox(
 	schema string,
 	store *pgxc.Store,
 ) error {
-	section("6. 事务性入队 Outbox（TransactionalAppender.AppendTx）")
+	section("7. 事务性入队 Outbox（TransactionalAppender.AppendTx）")
 
 	// 创建一张示例业务表 orders
 	if _, err := pool.Exec(ctx, fmt.Sprintf(`

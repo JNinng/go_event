@@ -42,6 +42,7 @@ var (
 	vectorizeTask  = event.Declare[VectorizeTask]("doc.vectorize")
 	indexRebuild   = event.Declare[IndexRebuild]("index.rebuild")
 	partitionJob   = event.Declare[VectorizeTask]("job.partitioned")
+	batchJob       = event.Declare[VectorizeTask]("job.batch")
 	orderCreated   = event.Declare[OrderCreated]("order.created")
 	dynamicNotice  = event.Declare[DynamicNotice]("notice.dynamic")
 	driverLowLevel = event.Declare[DocUploaded]("driver.lowlevel")

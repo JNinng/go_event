@@ -30,7 +30,10 @@ func run() error {
 	if dsn == "" {
 		dsn = defaultDSN
 	}
+	return runWithConfig(ctx, dsn, os.Getenv("KEEP_SCHEMA") == "1")
+}
 
+func runWithConfig(ctx context.Context, dsn string, keepSchema bool) error {
 	// 日志器：Warn 级别减少热路径噪音，重要生命周期与示例进度由 fmt 输出。
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{
 		Level: slog.LevelWarn,
@@ -55,7 +58,7 @@ func run() error {
 
 	// 独立临时 schema，避免污染默认库；设 KEEP_SCHEMA=1 可保留表便于手工检查。
 	schema := fmt.Sprintf("go_event_demo_%d", time.Now().UnixNano())
-	if os.Getenv("KEEP_SCHEMA") != "1" {
+	if !keepSchema {
 		defer func() {
 			cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cleanCancel()
@@ -86,24 +89,29 @@ func run() error {
 		return fmt.Errorf("section 5 (partition fairness): %w", err)
 	}
 
-	// 6. 事务性入队 Outbox（TransactionalAppender.AppendTx：提交与回滚）
+	// 6. 批量认领（Driver.Claim Limit 分批 + Runner 并发槽位批认领）
+	if err := demoBatchClaim(ctx, store, logger, mp, obs); err != nil {
+		return fmt.Errorf("section 6 (batch claim): %w", err)
+	}
+
+	// 7. 事务性入队 Outbox（TransactionalAppender.AppendTx：提交与回滚）
 	if err := demoTransactionalOutbox(ctx, pool, schema, store); err != nil {
-		return fmt.Errorf("section 6 (outbox): %w", err)
+		return fmt.Errorf("section 7 (outbox): %w", err)
 	}
 
-	// 7. 只读查询面 Inspector 与管理写面 Admin（含互斥锁超时 ErrAdminLockTimeout）
+	// 8. 只读查询面 Inspector 与管理写面 Admin（含互斥锁超时 ErrAdminLockTimeout）
 	if err := demoInspectorAndAdmin(ctx, pool, schema, store, logger, mp, obs); err != nil {
-		return fmt.Errorf("section 7 (inspector/admin): %w", err)
+		return fmt.Errorf("section 8 (inspector/admin): %w", err)
 	}
 
-	// 8. 底层 Driver 原子原语（Append / HeadPosition / Fetch / Claim / Heartbeat / Fail / Complete / SanitizeErrorSummary）
+	// 9. 底层 Driver 原子原语（Append / HeadPosition / Fetch / Claim / Heartbeat / Fail / Complete / SanitizeErrorSummary）
 	if err := demoLowLevelDriver(ctx, store.Driver); err != nil {
-		return fmt.Errorf("section 8 (driver): %w", err)
+		return fmt.Errorf("section 9 (driver): %w", err)
 	}
 
-	// 9. 可观测汇总：OpenTelemetry 指标快照与 ObserverV4 统计
+	// 10. 可观测汇总：OpenTelemetry 指标快照与 ObserverV4 统计
 	if err := demoObservabilitySummary(ctx, reader, obs); err != nil {
-		return fmt.Errorf("section 9 (observability): %w", err)
+		return fmt.Errorf("section 10 (observability): %w", err)
 	}
 
 	// 顺带演示 MigrateNone 模式构造的运行面能正常读取已迁移的 schema。
