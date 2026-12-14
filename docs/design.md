@@ -564,7 +564,15 @@ RabbitMQ、Kafka 排除）见 [ADR 0005](adr/0005-backend-capability-boundary.md
   延迟事件为信封字段、唤醒为 pgxc 具体构造 `Wake`）；管理面查询、真
   推送投递（DeliverySource）仍为规划项；outbox
   （TransactionalAppender）已提前落地（§9.2）。
-- **事件链**：correlation\_id / causation\_id 贯穿，追踪一条业务链上的事件族。
+- **事件链**：决策已定、实现未排期（[ADR 0018](adr/0018-event-chain.md)）
+  ——信封可选字段 `CorrelationID`（链 ID，一条业务链的事件族共享；链根
+  自身不设置）与 `CausationID`（直接前因标识）：纯透传（机制零耦合，不
+  参与 Append / Fetch / Claim 与保留期清理）、任意字符串不校验（引用行
+  可能过保留期清理，不保证可解引用）、不做 Inspector 查询、不建索引；
+  便捷派生工具 `Chain` / `Envelope.Chain()` / `WithChain`（Handler 再发
+  布一行选项完成传播，库不做自动传播——显式选项、无隐式上下文）；Postgres
+  后端为版本计划 v6 加两列（expand-only、不建索引；混合版本旧二进制丢
+  失链字段——标注非保证）。
 - **批量认领**：已落地——`Driver.Claim` 以 `ClaimQuery.Limit` 原生支持单事务
   一次抢多条，`Runner` 认领每轮按 `min(WithFetchLimit, 空闲并发槽位)` 批量
   认领（§5.4、§9.1）；契约套件 `RunSuite` 钉死多轮分批耗尽、并发互斥、混合
