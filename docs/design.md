@@ -83,7 +83,10 @@ core：编排层（poll 循环、心跳、重试上限、就近唤醒、并发�
   幂等成功：首写为准，不覆盖既有行、不触发重投，不校验 payload 一致性
   （同 ID 即同一事件，写进契约）。Envelope 携带元数据块（string 键值），后端原样存储透传、不解释
   语义；暂用于携带 trace\_id（使用方可注入 otel TraceID 等追踪上下文）做事件流
-  与调用链的关联。
+  与调用链的关联。事件链字段（`CorrelationID` / `CausationID`，ADR 0018）
+  为类型化透传：correlation\_id 贯穿一条业务链的事件族、causation\_id 指向
+  直接前因，库不校验、不解释，经便捷派生 `Chain` / `Envelope.Chain()` /
+  `WithChain` 一行传播（ADR 0018）。
 - **依赖策略**：core 依赖 stdlib（slog）与 otel metric API，不携带任何数据库
   驱动，也不依赖具体方言；方言 DDL（版本计划、期望对象、锁语句与共享执行器）
   放在独立 `postgresschema` 模块，只做构造、不 import 驱动；各后端 require
@@ -278,8 +281,8 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
 | 能力    | 接口面                           | 语义要点                                                                                                                                                                 |
 | ----- | ----------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | 事件声明  | 泛型 `Declare[T]` / `NoPayload` | Type 名是认领与路由的稳定标识；payload 默认 JSON codec、可插拔                                                                                                                          |
-| 事件信封  | Envelope                      | 发布侧唯一 ID、Type、Payload、元数据块（透传）、OccurredAt、DeliverAt（最早投递时刻，零值=立即，ADR 0013）、CoalesceKey（合并投递键，空串=未设置，ADR 0014）；Attempts/LastAttempt 为 core 运行时注入（认领消费按租约尝试序号与 RetryLimit 计算，广播恒 0/false）                                                                                                                          |
-| 生产    | Publisher                     | Publish 发布；ID 与元数据缺省自动填充；`WithDeliverAt` 声明延迟投递（ADR 0013）；`WithCoalesceKey` 声明合并投递键（ADR 0014）；ID 生成器等构造级注入；outbox 拓展见生产化能力                                                                                                                |
+| 事件信封  | Envelope                      | 发布侧唯一 ID、Type、Payload、元数据块（透传）、OccurredAt、DeliverAt（最早投递时刻，零值=立即，ADR 0013）、CoalesceKey（合并投递键，空串=未设置，ADR 0014）、PartitionKey（分区键，空串=未设置，ADR 0016）、CorrelationID / CausationID（事件链，空串=未设置，ADR 0018）；Attempts/LastAttempt 为 core 运行时注入（认领消费按租约尝试序号与 RetryLimit 计算，广播恒 0/false）                                                                                                                          |
+| 生产    | Publisher                     | Publish 发布；ID 与元数据缺省自动填充；`WithDeliverAt` 声明延迟投递（ADR 0013）；`WithCoalesceKey` 声明合并投递键（ADR 0014）；`WithPartitionKey` 声明分区键（ADR 0016）；`WithCorrelationID` / `WithCausationID` / `WithChain` 声明事件链（ADR 0018）；ID 生成器等构造级注入；outbox 拓展见生产化能力                                                                                                                |
 | 消费编排  | Runner + Subscribe            | 订阅级声明消费方式（广播/认领命名式入口，同一 Runner 可混合承载）与消费者身份（仅认领消费，构造默认 + 订阅级覆盖）、并发、租约、轮询间隔、重试上限与退避（仅认领消费；广播消费失败即跳过，见 §5.2）；两种方式同一订阅签名（强类型糖）；订阅全生命周期可注册（Stop 前），启动后动态注册即时生效（ADR 0015）；签名见 docs/api.md                                              |
 | 后端缝合点 | Driver                        | 单次原子操作，需求条件（订阅类型集 + 租约过期判据 + 可认领/水位条件）在单条 Fetch/Claim 内下推：Append / Fetch、HeadPosition（广播消费，水位条件与基线锚点由 core 传入）/ Claim、Heartbeat、Complete、Fail（认领消费）；语义见 §5 与 ADR |
 | 查询面（可选） | Inspector                 | 只读查询，按能力探测接入（ADR 0005）：（事件 × 消费者身份）状态与重试计数；按身份的状态分档计数——pending（该身份无认领行且未被取代）/ superseded（无认领行且已被合并取代，事件行属性档，ADR 0014）/ retrying / processing / failed / done（done 为归档档，六档互斥且完备）；failed 事件偏移分页列表（错误摘要与 failed_at 随行返回，ADR 0009）。与 Driver 共享连接与命名空间选项；只读、不参与认领/完成路径；结果仅在保留窗口内可见（硬边界，§5.2） |
@@ -289,6 +292,7 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
 | 延迟投递    | RawEnvelope.DeliverAt          | 定时投递（[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）：最早投递时刻随信封落库（零值=立即），Fetch / Claim 下推 `deliver_at <= now`（判据时钟由 core 随 FetchQuery.Now / ClaimQuery.Now 下推，过滤在单条操作内完成，ADR 0004）；保留窗口自可投递时刻起算（COALESCE(deliver_at, occurred_at)）——延迟行不因「等待投递」被清理；HeadPosition / position 语义不变；**广播组合边界**：延迟行可被水位越过而不再投递（§5.2），需要定时必达用认领消费；经 Publish 的 `WithDeliverAt` 与事务性入队的 `RawEnvelope.DeliverAt` 均可设置 |
 | 合并投递    | RawEnvelope.CoalesceKey        | 同键最新一次消费（[ADR 0014](adr/0014-coalescing-delivery.md)）：合并键随信封落库（空串=NULL，未设置），作用域为 (Type, key)、与事件 ID 正交（重复 Append 同 ID 不触发取代——幂等与合并正交）；Append 单条 CTE 原子「置同键待消费前驱 superseded + 插入新行」（v1 保守取代范围：仅无任何认领行的待消费前驱，处理中 / 等退避 / 租约过期待接管 / 终态行不动，新事件照常排队）；Fetch / Claim 下推排除被取代行——广播水位直接越过、认领不发放、新消费者身份同样跳过（superseded 是事件行属性）；HeadPosition / position 语义不变（被取代行照常占 position）；被取代的延迟行永不到期投递；superseded 行照常参与保留期清理；窗口语义不内建——去抖经与 `WithDeliverAt` 组合表达（合并键 + deliver_at = now + 静默期，每次新发布自带基线，须每次发布新 ID）；取代行数随 `Driver.Append` 的 `AppendResult` 返回（与落库事实一致），core 发射 `<scope>.append.supersede` 计数；`AppendTx` 的取代与插入同事务（不返回计数，ADR 0012 边界不变）；Postgres 后端为版本计划 v4 加列 `event.coalesce_key` / `event.superseded_at`（expand-only，混合版本下旧二进制照常消费被取代行——合并是优化不是正确性保证） |
 | 分区公平    | RawEnvelope.PartitionKey       | 认领拾取按（分区内位次, position）交错（[ADR 0016](adr/0016-partition-fair-claim.md)）：分区键随信封落库（空串=NULL，未设置），作用域 (Type, key)、与事件 ID 与合并键正交，经 Publish 的 `WithPartitionKey` 与事务性入队的 `RawEnvelope.PartitionKey` 均可设置；位次在「同区未终态、未取代的本身份在途与可认领行」中按 position 计数——洪泛键的在途工作使其后继行退位，其他键队首（rank-1）优先（max-min 公平），单区独占积压仍占满批次限额（吞吐不降）；无键行各自独立成区，全表无键时与 position FIFO 完全一致（退化等价）；退避中的前驱不阻塞同区后继（分区公平不是分区串行——每键串行属分区单飞、另立能力）；批次成员构成遵循交错、批次内返回顺序不承诺；广播消费不使用（Fetch 不做交错，水位与 position 语义不变）；Postgres 后端为版本计划 v5 加列 `event.partition_key`（expand-only、不建索引——分区键不是过滤谓词；混合版本下旧二进制按 position FIFO 消费——公平是调度优化不是正确性保证）；成本口径：秩窗口需枚举全部可认领与在途行，超大积压先合并投递或类型拆分（§9.3） |
+| 事件链    | RawEnvelope.CorrelationID / CausationID | 业务链事件的族追踪与因果回溯（[ADR 0018](adr/0018-event-chain.md)）：链 ID correlation\_id 一条业务链的事件族共享（链根自身不设置——链根 = 链上事件的 correlation\_id 所指，即根事件 ID）、直接前因 causation\_id 指向引发本事件的那条事件；两字段随信封落库（空串=NULL，未设置）、广播与认领两路同形透传，任意字符串不校验（标注非外键，允许指向外部系统消息 ID；引用行可能已过保留期清理，不保证可解引用）；机制零耦合：不参与 Append / Fetch / Claim / HeadPosition 语义与保留期清理，不做过滤谓词、不建索引、不做 Inspector 查询（后续按链查询另立 ADR，以本字段与落库形态为前置且兼容）；便捷派生 `Chain` / `Envelope.Chain()` / `WithChain`：Handler 再发布一行完成传播（causation=父 ID、继承链根，父未入链以父 ID 为新链根），库不做自动传播（显式选项、无隐式上下文；跨进程由调用方携带 Chain 值、对端 WithChain 重建）；与合并键 / 分区键 / deliver\_at / 元数据正交（`WithChain` 与同字段选项按顺序后设覆盖先设）；Postgres 后端为版本计划 v6 加列 `event.correlation_id` / `event.causation_id`（expand-only、不建索引；混合版本下旧二进制照常发布与消费，仅链字段随信封往返丢失——标注非保证）；契约套件 `RunEventChainSuite` + `RunSuite` 信封字段用例覆盖链字段直达 handler |
 | 跨实例唤醒（可选） | pgxc Wake                    | 低延迟唤醒（[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）：仅信号、不承载投递保证（ADR 0003 边界不变，错过的信号由周期 poll 兜底）。pgxc 原生 LISTEN/NOTIFY——发布侧 INSERT 经 CTE 发 `pg_notify`（仅实际插入行时；通道与 payload 只带 schema 名，不带事件内容；随事务提交可见，事务性入队的信号在提交时刻发出），订阅侧 `Wake` 专用连接 LISTEN `go_event_wake_<schema>`（前缀 + 全名超 63 字节的 schema 走确定性哈希通道名，两侧同源派生必然一致，任意合法 schema 都有通道）、断线有界退避重连，`Bind(*event.LocalWake)` 桥接为 `NotifyAll` 信号（跨实例信号触发本地已挂起的 Fetch/唤醒等待）；postgrec 退化轮询（database/sql 无驱动无关的 LISTEN 接入）；inmem 无跨实例面（同进程 LocalWake 已覆盖） |
 
 ## 7. 仓库布局
@@ -306,7 +310,7 @@ go_event/
 ├── postgrec/        # Postgres 后端（标准库）：event/event_claim 表、SKIP LOCKED、迁移执行
 ├── pgxc/            # Postgres 后端（pgx v5）：event/event_claim 表、SKIP LOCKED、迁移执行
 ├── postgresschema/  # Postgres 方言 DDL 单一事实源：版本计划、期望对象、共享执行器（无驱动依赖）
-├── eventtest/       # 契约测试套件：RunSuite/RunRetentionSuite/RunDelayedDeliverySuite/RunCoalescingSuite/RunPartitionFairnessSuite/RunMigrationSuite/RunInspectorSuite/RunAdminReplaySuite/RunStoreSuite/RunTransactionalAppendSuite
+├── eventtest/       # 契约测试套件：RunSuite/RunRetentionSuite/RunDelayedDeliverySuite/RunCoalescingSuite/RunPartitionFairnessSuite/RunEventChainSuite/RunMigrationSuite/RunInspectorSuite/RunAdminReplaySuite/RunStoreSuite/RunTransactionalAppendSuite
 │   ├── inmem/       # 进程内 Driver（契约测试与使用方本地测试）
 │   └── simmigrate/  # 迁移契约测试的进程内模拟 backend（语句边界故障注入）
 └── docs/
@@ -564,15 +568,14 @@ RabbitMQ、Kafka 排除）见 [ADR 0005](adr/0005-backend-capability-boundary.md
   延迟事件为信封字段、唤醒为 pgxc 具体构造 `Wake`）；管理面查询、真
   推送投递（DeliverySource）仍为规划项；outbox
   （TransactionalAppender）已提前落地（§9.2）。
-- **事件链**：决策已定、实现未排期（[ADR 0018](adr/0018-event-chain.md)）
-  ——信封可选字段 `CorrelationID`（链 ID，一条业务链的事件族共享；链根
-  自身不设置）与 `CausationID`（直接前因标识）：纯透传（机制零耦合，不
-  参与 Append / Fetch / Claim 与保留期清理）、任意字符串不校验（引用行
-  可能过保留期清理，不保证可解引用）、不做 Inspector 查询、不建索引；
-  便捷派生工具 `Chain` / `Envelope.Chain()` / `WithChain`（Handler 再发
-  布一行选项完成传播，库不做自动传播——显式选项、无隐式上下文）；Postgres
-  后端为版本计划 v6 加两列（expand-only、不建索引；混合版本旧二进制丢
-  失链字段——标注非保证）。
+- **事件链**：已落地——见 §6 表格「事件链」行与
+  [ADR 0018](adr/0018-event-chain.md)。信封可选字段
+  `CorrelationID`（链 ID，链根自身不设置）与 `CausationID`（直接前因
+  标识），Publish 的 `WithCorrelationID` / `WithCausationID` / `WithChain`
+  与事务性入队均可设置；纯透传（机制零耦合、不校验、不建索引、不做
+  Inspector 查询）；便捷派生 `Chain` / `Envelope.Chain()` / `WithChain`
+  一行传播，库不做自动传播；Postgres 后端为版本计划 v6 加列
+  （expand-only、不建索引），契约套件 `RunEventChainSuite`。
 - **批量认领**：已落地——`Driver.Claim` 以 `ClaimQuery.Limit` 原生支持单事务
   一次抢多条，`Runner` 认领每轮按 `min(WithFetchLimit, 空闲并发槽位)` 批量
   认领（§5.4、§9.1）；契约套件 `RunSuite` 钉死多轮分批耗尽、并发互斥、混合

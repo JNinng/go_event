@@ -76,6 +76,18 @@ type Envelope[T any] struct {
 	// (Type, PartitionKey)；空串表示未设置（各自独立成区，行为同无键）。
 	// 广播消费不使用（无簿记、水位语义不变），仅作透传字段。
 	PartitionKey string
+	// CorrelationID 是链 ID（WithCorrelationID / WithChain 设置，ADR 0018）：
+	// 同一条业务链上派生的全部事件共享同一值；链根事件自身不设置（空串），
+	// 链根 = 链上事件的 CorrelationID 所指（即根事件 ID）。任意字符串、
+	// 库不校验（标注非外键，允许指向外部系统消息 ID）。纯透传字段：不参
+	// 与投递语义，库只声明不解释。Handler 内再发布通常经 Envelope.Chain
+	// 一行派生。
+	CorrelationID string
+	// CausationID 是直接前因的标识（WithCausationID / WithChain 设置，
+	// ADR 0018）：指向引发本事件的那条事件。任意字符串、库不校验，且不
+	// 保证可解引用（被指事件可能已过保留期清理）。空串表示未设置（链根
+	// 事件无前因）。
+	CausationID string
 
 	// Attempts 是本次投递的尝试序号（含本次）：新认领为「已失败次数 + 1」，
 	// 接管认领在先前基础上递增。仅认领消费有意义，广播消费恒为 0。
@@ -115,6 +127,13 @@ type RawEnvelope struct {
 	// 区串行），单区独占积压时仍占满批次限额（吞吐不降）。广播消费不
 	// 使用——Fetch 不做交错，水位与 position 语义不变。空串表示未设置。
 	PartitionKey string
+	// CorrelationID / CausationID 是事件链字段（ADR 0018）：后端原样落库
+	// （空串存 NULL），广播与认领两路消费同形透传。机制零耦合：不参与
+	// Append / Fetch / Claim / HeadPosition 语义与保留期清理，不做过滤谓
+	// 词。任意字符串、库不校验（引用行可能已过保留期清理，不保证可解引
+	// 用）。空串表示未设置。
+	CorrelationID string
+	CausationID   string
 	// Position 是后端定义的全序位置（如 Postgres bigserial），仅用于
 	// 广播消费的已读水位条件（ADR 0004）：core 内存按订阅类型维护、
 	// 只进不退，Fetch 时原样回传。Append 输入侧忽略此字段。
@@ -141,16 +160,39 @@ func wrapHandler[T any](r *Runner, h Handler[T]) func(context.Context, RawEnvelo
 			return err
 		}
 		return h(ctx, Envelope[T]{
-			ID:          raw.ID,
-			Type:        raw.Type,
-			Payload:     payload,
-			Metadata:    raw.Metadata,
-			OccurredAt:  raw.OccurredAt,
-			DeliverAt:    raw.DeliverAt,
-			CoalesceKey:  raw.CoalesceKey,
-			PartitionKey: raw.PartitionKey,
-			Attempts:     raw.Attempts,
-			LastAttempt:  raw.LastAttempt,
+			ID:            raw.ID,
+			Type:          raw.Type,
+			Payload:       payload,
+			Metadata:      raw.Metadata,
+			OccurredAt:    raw.OccurredAt,
+			DeliverAt:     raw.DeliverAt,
+			CoalesceKey:   raw.CoalesceKey,
+			PartitionKey:  raw.PartitionKey,
+			CorrelationID: raw.CorrelationID,
+			CausationID:   raw.CausationID,
+			Attempts:      raw.Attempts,
+			LastAttempt:   raw.LastAttempt,
 		})
 	}
+}
+
+// Chain 是一次链路派生结果的载体（ADR 0018）：以某条被消费事件为直接前
+// 因发布子事件所需的两个字段值。两字段即契约全貌、序列化友好，可跨进程
+// 携带——RPC 场景由调用方把 Chain 随请求传输、对端经 WithChain（或
+// WithCorrelationID / WithCausationID）显式重建；库不做隐式上下文传播。
+type Chain struct {
+	CorrelationID string
+	CausationID   string
+}
+
+// Chain 以本事件为直接前因，派生子事件的链路值（ADR 0018，纯函数，不落
+// 库不校验）：CausationID = 本事件 ID；CorrelationID 继承本事件的，未设
+// 置时以本事件 ID 为新链根——任何未入链事件被消费再发布，即开启新链。
+// 经 WithChain 声明为发布选项；事务性入队取两字段直填 RawEnvelope。
+func (e Envelope[T]) Chain() Chain {
+	corr := e.CorrelationID
+	if corr == "" {
+		corr = e.ID
+	}
+	return Chain{CorrelationID: corr, CausationID: e.ID}
 }

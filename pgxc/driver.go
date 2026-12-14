@@ -241,7 +241,7 @@ func (d *Driver) Fetch(ctx context.Context, q event.FetchQuery) ([]event.RawEnve
 		}
 	}
 	rows, err := d.pool.Query(ctx, fmt.Sprintf(`
-SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key
+SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key, correlation_id, causation_id
 FROM %s.event
 WHERE type = $1 AND position > $2
   AND superseded_at IS NULL
@@ -425,7 +425,7 @@ SELECT event_id, claim_count, takeover FROM reclaim
 			ids = append(ids, tr.eventID)
 		}
 		rows, err = tx.Query(ctx, fmt.Sprintf(`
-SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key
+SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key, correlation_id, causation_id
 FROM %s.event WHERE id = ANY($1) ORDER BY position ASC`, d.schema), ids)
 		if err != nil {
 			return event.ClaimResult{}, fmt.Errorf("pgxc: claim fetch: %w", err)
@@ -620,10 +620,12 @@ func collectEnvelopes(rows pgx.Rows) ([]event.RawEnvelope, error) {
 		var e event.RawEnvelope
 		var meta []byte
 		var pos int64
-		var deliverAt *time.Time // NULL = 立即可投递（零值）
-		var coalesceKey *string  // NULL = 未设置（空串）
-		var partitionKey *string // NULL = 未设置（空串）
-		if err := rows.Scan(&e.ID, &e.Type, &e.Payload, &meta, &e.OccurredAt, &pos, &deliverAt, &coalesceKey, &partitionKey); err != nil {
+		var deliverAt *time.Time  // NULL = 立即可投递（零值）
+		var coalesceKey *string   // NULL = 未设置（空串）
+		var partitionKey *string  // NULL = 未设置（空串）
+		var correlationID *string // NULL = 未设置（空串，ADR 0018）
+		var causationID *string   // NULL = 未设置（空串，ADR 0018）
+		if err := rows.Scan(&e.ID, &e.Type, &e.Payload, &meta, &e.OccurredAt, &pos, &deliverAt, &coalesceKey, &partitionKey, &correlationID, &causationID); err != nil {
 			return nil, fmt.Errorf("pgxc: scan envelope: %w", err)
 		}
 		e.Position = strconv.FormatInt(pos, 10)
@@ -635,6 +637,12 @@ func collectEnvelopes(rows pgx.Rows) ([]event.RawEnvelope, error) {
 		}
 		if partitionKey != nil {
 			e.PartitionKey = *partitionKey
+		}
+		if correlationID != nil {
+			e.CorrelationID = *correlationID
+		}
+		if causationID != nil {
+			e.CausationID = *causationID
 		}
 		if len(meta) > 0 {
 			if err := json.Unmarshal(meta, &e.Metadata); err != nil {

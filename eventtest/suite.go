@@ -3,7 +3,9 @@
 // core 编排语义与启动后动态注册（ADR 0015）；RunRetentionSuite /
 // RunDelayedDeliverySuite 覆盖保留窗口清理资格与延迟事件（design.md
 // §5.2、ADR 0013）；RunCoalescingSuite 覆盖合并投递（同键最新一次消费，
-// ADR 0014）；RunMigrationSuite 经 MigrationBackend 覆盖持久结构初始化面；
+// ADR 0014）；RunPartitionFairnessSuite 覆盖分区公平认领（ADR 0016）；
+// RunEventChainSuite 覆盖事件链字段纯透传与 Chain 派生（ADR 0018）；
+// RunMigrationSuite 经 MigrationBackend 覆盖持久结构初始化面；
 // RunInspectorSuite / RunAdminReplaySuite / RunTransactionalAppendSuite
 // 覆盖只读查询面（ADR 0005）、管理面重放（ADR 0010）与 outbox 事务性
 // 入队（ADR 0012）三个可选面；RunStoreSuite 覆盖组合对象 Store 的三面

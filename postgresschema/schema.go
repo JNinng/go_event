@@ -73,6 +73,18 @@ func EventPartitionVersionColumns() []Column {
 	}
 }
 
+// EventChainVersionColumns 返回 event 表基线之后以 ALTER TABLE ...
+// ADD COLUMN IF NOT EXISTS 追加的列（顺序即版本计划 v6 语句顺序）：链 ID
+// correlation_id 与直接前因 causation_id，均可空、无默认值（NULL = 未设
+// 置，事件链 ADR 0018）。纯透传字段、机制零耦合：不参与任何读取路径谓
+// 词，不建索引。
+func EventChainVersionColumns() []Column {
+	return []Column{
+		{Name: "correlation_id", DataType: "text"},
+		{Name: "causation_id", DataType: "text"},
+	}
+}
+
 // EventClaimColumns 返回 event_claim 表的期望列（顺序即建表顺序）。仅含
 // 基线 v1 建表列；基线之后以 ADD COLUMN IF NOT EXISTS 追加的列见
 // EventClaimVersionColumns（独立列对象参与期望对象集合，不进本表定义）。
@@ -235,6 +247,16 @@ func ExpectedObjects(schema string) []Object {
 	})
 	// v5 分区公平认领：独立列对象（event.partition_key，ADR 0016）。
 	for _, col := range EventPartitionVersionColumns() {
+		objs = append(objs, Object{
+			Kind:    event.KindColumn,
+			Name:    Qualified(schema, TableEvent) + "." + col.Name,
+			Table:   TableEvent,
+			Columns: []Column{col},
+		})
+	}
+	// v6 事件链：独立列对象（event.correlation_id / event.causation_id，
+	// ADR 0018）。
+	for _, col := range EventChainVersionColumns() {
 		objs = append(objs, Object{
 			Kind:    event.KindColumn,
 			Name:    Qualified(schema, TableEvent) + "." + col.Name,

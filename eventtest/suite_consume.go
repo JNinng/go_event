@@ -308,15 +308,15 @@ func testFetchLimitNoStarvation(t *testing.T, d event.Driver) {
 	})
 }
 
-// 发布侧填充的信封字段（ID、元数据、OccurredAt）经 handler 原样送达
-// （design.md §4：ID 是幂等去重与追踪主键，元数据透传）。
+// 发布侧填充的信封字段（ID、元数据、OccurredAt、事件链 ADR 0018）经
+// handler 原样送达（design.md §4：ID 是幂等去重与追踪主键，元数据透传）。
 func testEnvelopeFieldsReachHandler(t *testing.T, d event.Driver) {
 	ctx := t.Context()
 	ev := event.Declare[suitePayload]("env-" + t.Name())
 	pub := event.NewPublisher(d, event.WithIDGenerator(func() string { return "env-fixed-id" }))
 
 	var mu sync.Mutex
-	var gotID, gotTrace string
+	var gotID, gotTrace, gotCorr, gotCaus string
 	var gotOccurred time.Time
 	delivered := make(chan struct{})
 	run := event.NewRunner(d, event.WithPollInterval(5*time.Millisecond),
@@ -324,6 +324,7 @@ func testEnvelopeFieldsReachHandler(t *testing.T, d event.Driver) {
 	if err := ev.SubscribeClaim(run, func(_ context.Context, e event.Envelope[suitePayload]) error {
 		mu.Lock()
 		gotID, gotTrace, gotOccurred = e.ID, e.Metadata["trace_id"], e.OccurredAt
+		gotCorr, gotCaus = e.CorrelationID, e.CausationID
 		mu.Unlock()
 		close(delivered)
 		return nil
@@ -336,7 +337,8 @@ func testEnvelopeFieldsReachHandler(t *testing.T, d event.Driver) {
 	defer func() { _ = run.Stop(context.WithoutCancel(ctx)) }()
 
 	mustPublish(t, ctx, pub, ev, suitePayload{"m"},
-		event.WithMetadata(map[string]string{"trace_id": "tr-env"}))
+		event.WithMetadata(map[string]string{"trace_id": "tr-env"}),
+		event.WithChain(event.Chain{CorrelationID: "tr-corr", CausationID: "tr-cause"}))
 	select {
 	case <-delivered:
 	case <-time.After(5 * time.Second):
@@ -349,6 +351,9 @@ func testEnvelopeFieldsReachHandler(t *testing.T, d event.Driver) {
 	}
 	if gotTrace != "tr-env" {
 		t.Fatalf("metadata must reach handler, got trace_id %q", gotTrace)
+	}
+	if gotCorr != "tr-corr" || gotCaus != "tr-cause" {
+		t.Fatalf("chain fields must reach handler, got corr %q caus %q", gotCorr, gotCaus)
 	}
 	if gotOccurred.IsZero() {
 		t.Fatal("OccurredAt must be filled by publisher")

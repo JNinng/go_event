@@ -235,7 +235,7 @@ func (d *Driver) Fetch(ctx context.Context, q event.FetchQuery) ([]event.RawEnve
 		}
 	}
 	rows, err := d.db.QueryContext(ctx, fmt.Sprintf(`
-SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key
+SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key, correlation_id, causation_id
 FROM %s.event
 WHERE type = $1 AND position > $2
   AND superseded_at IS NULL
@@ -476,7 +476,7 @@ SELECT event_id, claim_count, takeover FROM reclaim
 // database/sql 无数组绑定，用动态 IN 参数（driver 无关）。
 func fetchByIDInTx(ctx context.Context, tx *sql.Tx, schema string, ids []string) (map[string]event.RawEnvelope, error) {
 	var sb strings.Builder
-	fmt.Fprintf(&sb, `SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key FROM %s.event WHERE id IN (`, schema)
+	fmt.Fprintf(&sb, `SELECT id, type, payload, metadata, occurred_at, position, deliver_at, coalesce_key, partition_key, correlation_id, causation_id FROM %s.event WHERE id IN (`, schema)
 	args := make([]any, 0, len(ids))
 	for i, id := range ids {
 		if i > 0 {
@@ -634,10 +634,12 @@ func scanEnvelopes(rows *sql.Rows) ([]event.RawEnvelope, error) {
 		var e event.RawEnvelope
 		var meta []byte
 		var pos int64
-		var deliverAt sql.NullTime   // NULL = 立即可投递（零值）
-		var coalesceKey sql.NullString // NULL = 未设置（空串）
-		var partitionKey sql.NullString // NULL = 未设置（空串）
-		if err := rows.Scan(&e.ID, &e.Type, &e.Payload, &meta, &e.OccurredAt, &pos, &deliverAt, &coalesceKey, &partitionKey); err != nil {
+		var deliverAt sql.NullTime       // NULL = 立即可投递（零值）
+		var coalesceKey sql.NullString   // NULL = 未设置（空串）
+		var partitionKey sql.NullString  // NULL = 未设置（空串）
+		var correlationID sql.NullString // NULL = 未设置（空串，ADR 0018）
+		var causationID sql.NullString   // NULL = 未设置（空串，ADR 0018）
+		if err := rows.Scan(&e.ID, &e.Type, &e.Payload, &meta, &e.OccurredAt, &pos, &deliverAt, &coalesceKey, &partitionKey, &correlationID, &causationID); err != nil {
 			return nil, fmt.Errorf("postgrec: scan envelope: %w", err)
 		}
 		e.Position = strconv.FormatInt(pos, 10)
@@ -649,6 +651,12 @@ func scanEnvelopes(rows *sql.Rows) ([]event.RawEnvelope, error) {
 		}
 		if partitionKey.Valid {
 			e.PartitionKey = partitionKey.String
+		}
+		if correlationID.Valid {
+			e.CorrelationID = correlationID.String
+		}
+		if causationID.Valid {
+			e.CausationID = causationID.String
 		}
 		if len(meta) > 0 {
 			if err := json.Unmarshal(meta, &e.Metadata); err != nil {

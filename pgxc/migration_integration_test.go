@@ -1342,3 +1342,67 @@ func TestMigrateUpgradesV4Baseline(t *testing.T) {
 		}
 	})
 }
+
+// 旧二进制（v5）升级：Migrate 幂等补齐 v6 事件链列（event.correlation_id
+// / event.causation_id，ADR 0018），升级随部署隐式发生（ADR 0007）；Verify
+// 对 v5 基线报告缺失列（待升级）。expand-only 加列对既有行与旧二进制无害
+// ——混合版本下旧二进制照常发布与消费，仅链字段随信封往返丢失（链字段是
+// 惰性标注不是投递语义，标注非保证，ADR 0018）。
+func TestMigrateUpgradesV5Baseline(t *testing.T) {
+	pool := migrationPool(t)
+
+	t.Run("V5Baseline_Migrate_AddsChainColumns", func(t *testing.T) {
+		schema := newMigrationSchema(t, pool)
+		for v := 1; v <= 5; v++ {
+			provisionVersion(t, pool, schema, v)
+		}
+		if err := pgxc.Migrate(context.Background(), pool, pgxc.WithSchema(schema)); err != nil {
+			t.Fatalf("migrate over v5 baseline: %v", err)
+		}
+		if !columnExists(t, pool, schema, "event", "correlation_id") ||
+			!columnExists(t, pool, schema, "event", "causation_id") {
+			t.Fatal("v6 chain columns not added to event")
+		}
+	})
+	t.Run("V5Baseline_MigrateTwice_Idempotent", func(t *testing.T) {
+		schema := newMigrationSchema(t, pool)
+		for v := 1; v <= 5; v++ {
+			provisionVersion(t, pool, schema, v)
+		}
+		if err := pgxc.Migrate(context.Background(), pool, pgxc.WithSchema(schema)); err != nil {
+			t.Fatalf("migrate 1: %v", err)
+		}
+		if err := pgxc.Migrate(context.Background(), pool, pgxc.WithSchema(schema)); err != nil {
+			t.Fatalf("migrate 2: %v", err)
+		}
+	})
+	t.Run("V5Baseline_Verify_ReportsMissingChainColumns", func(t *testing.T) {
+		schema := newMigrationSchema(t, pool)
+		for v := 1; v <= 5; v++ {
+			provisionVersion(t, pool, schema, v)
+		}
+		report, err := pgxc.Verify(context.Background(), pool, pgxc.WithSchema(schema))
+		var verifyErr *event.VerifyError
+		if !errors.As(err, &verifyErr) {
+			t.Fatalf("verify on v5 baseline = %v, want *VerifyError (missing v6 columns)", err)
+		}
+		requireIssue(t, report,
+			postgresschema.Qualified(schema, "event")+".correlation_id",
+			event.KindColumn, event.ProblemMissing)
+		requireIssue(t, verifyErr.Report,
+			postgresschema.Qualified(schema, "event")+".causation_id",
+			event.KindColumn, event.ProblemMissing)
+	})
+	t.Run("V5Baseline_DriverFirstAppend_UpgradeConverges", func(t *testing.T) {
+		schema := newMigrationSchema(t, pool)
+		for v := 1; v <= 5; v++ {
+			provisionVersion(t, pool, schema, v)
+		}
+		drv := pgxc.NewDriver(pool, pgxc.WithSchema(schema))
+		exerciseDML(t, drv, "t.upgrade6", "up6")
+		if !columnExists(t, pool, schema, "event", "correlation_id") ||
+			!columnExists(t, pool, schema, "event", "causation_id") {
+			t.Fatal("create-mode first use must upgrade v5 baseline with chain columns")
+		}
+	})
+}

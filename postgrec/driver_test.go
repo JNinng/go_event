@@ -137,6 +137,13 @@ func TestPostgrecPartitionFairnessSuite(t *testing.T) {
 	eventtest.RunPartitionFairnessSuite(t, drv)
 }
 
+// 事件链契约（correlation_id / causation_id 纯透传，ADR 0018）：列映射随
+// 信封落库往返，契约套件全过。
+func TestPostgrecEventChainSuite(t *testing.T) {
+	_, drv, _ := testDB(t)
+	eventtest.RunEventChainSuite(t, drv)
+}
+
 // Admin 管理面重放契约（写路径由独立 Admin 承载：postgrec.NewAdmin 构造，
 // 与 Driver 共享连接与命名空间选项，不挂 Driver 类型）。重放事实经
 // ClaimStateReader 装配（SQL 适配 event_claim 行）断言；互斥与操作来源

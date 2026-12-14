@@ -6,6 +6,10 @@
 
 ### 新特性
 
+- **事件链（[ADR 0018](docs/adr/0018-event-chain.md)）**：信封新增可选字段 `CorrelationID`（链 ID）与 `CausationID`（直接前因标识）——correlation\_id 贯穿一条业务链上派生的全部事件族（链根事件自身不设置：链根 = 链上事件的 `CorrelationID` 所指），causation\_id 指向引发本事件的那条事件，支撑业务链的族追踪与因果回溯。
+  - 发布侧 `WithCorrelationID` / `WithCausationID` / `WithChain`，事务性入队 `RawEnvelope` 同名字段均可设置；两字段任意字符串、库不校验（标注非外键，允许指向外部系统消息 ID；引用行可能已过保留期清理，不保证可解引用），纯透传：不参与 Append / Fetch / Claim 语义与保留期清理，不做过滤谓词、不建索引、不做 Inspector 查询（按链查询另立 ADR，以本字段为前置且兼容）。
+  - 便捷派生：`Chain` 值类型 + `Envelope[T].Chain()`（causation = 本事件 ID、继承链根，父未入链以父事件 ID 为新链根）+ `WithChain` 选项——Handler 内再发布一行完成传播；库不做自动传播（显式选项、无隐式上下文），跨进程由调用方携带 `Chain` 两字段、对端 `WithChain` 显式重建。
+  - Postgres 后端（pgxc / postgrec）为版本计划 v6 加列 `event.correlation_id` / `event.causation_id`（expand-only、不建索引，升级随部署隐式发生；混合版本下旧二进制照常发布与消费，仅链字段随信封往返丢失——标注非保证）；inmem 同形实现；新增契约套件 `eventtest.RunEventChainSuite`（两路透传、空串 = 未设置零回归、Chain 派生三分支、选项顺序、与合并 / 分区 / 延迟 / 元数据组合正交），`RunSuite` 信封字段用例覆盖链字段直达 handler。
 - **dead-letter 处置钩子（[ADR 0017](docs/adr/0017-dead-letter-hook.md)）**：新增 Runner 级 `WithDeadLetterHandler(DeadLetterHandler)`，在事件进入 `failed` 终态时实时触发处置回调，同时覆盖显式 `Fail` 耗尽重试（`DeadLetterReasonHandlerFailed`）与租约过期接管耗尽重试（`DeadLetterReasonLeaseExpired`）两条路径。
   - `ClaimResult` 新增 `TerminalFailedEvents []DeadLetterEvent`（长度与 `TerminalFailed` 一致），各后端（`inmem`、`pgxc`、`postgrec`）在接管置终态时返回完整事件信封与元数据，并统一递增 `claim_count`。
   - 钩子在独立 goroutine 中以 best-effort 语义执行，不阻塞认领轮询与订阅并发槽位，纳入 `Runner.Stop(ctx)` 优雅等待；内部 recover panic 并记 `slog.Error` 日志，不重试、不影响主链路。终态兜底仍以 `Inspector.FailedEvents` 为准。
@@ -21,9 +25,10 @@
 
 ### 文档
 
+- 新增 [ADR 0018](docs/adr/0018-event-chain.md)：事件链的语义口径决策记录（纯透传与链根约定、引用域不校验的取舍、便捷派生工具、否决 Runner 自动传播与 Metadata 传播、schema v6、契约钉死）。
 - 新增 [ADR 0017](docs/adr/0017-dead-letter-hook.md)：dead-letter 处置钩子的语义与契约决策记录。
 - 新增 [ADR 0016](docs/adr/0016-partition-fair-claim.md)：分区公平认领的语义口径决策记录（位次定义含在途工作的关键取舍、两段化拾取与竞态守卫、schema v5、成本口径与已否决备选——每轮固定配额 / 跨轮轮转游标 / 分区单飞）。
-- design.md（§5.3 分区公平拾取、§5.4 两级公平正交、§6 能力面表格「分区公平」行、§9.3 已落地条目）、api.md（信封字段、`WithPartitionKey`、Claim 拾取顺序契约、套件签名）、usage.md（信封字段、发布语义配方与示例、选项速查、运维成本口径）、根 README 与双后端 README 能力边界表同步。
+- design.md（§4 事件链、§6 能力面表格「事件链」行、§9.3 已落地条目）、api.md（信封字段、`Chain` / `Envelope.Chain()`、三个链选项、套件签名）、usage.md（信封字段、发布语义配方与示例、选项速查、运维完整性边界）、根 README 与双后端 README 能力边界表同步。
 
 ## [v0.4.0] - 2026-11-22
 

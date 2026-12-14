@@ -64,6 +64,11 @@ func Plan(schema string) ([]Version, error) {
 		return nil, err
 	}
 	versions = append(versions, Version{Number: 5, Statements: v5})
+	v6, err := v6Statements(schema)
+	if err != nil {
+		return nil, err
+	}
+	versions = append(versions, Version{Number: 6, Statements: v6})
 	// 后续版本在此按 Number 递增追加；每版至少一条语句。
 	return versions, nil
 }
@@ -257,6 +262,26 @@ func v5Statements(schema string) ([]string, error) {
 		return nil, err
 	}
 	cols := EventPartitionVersionColumns()
+	stmts := make([]string, 0, len(cols))
+	for _, col := range cols {
+		stmts = append(stmts, fmt.Sprintf(
+			`ALTER TABLE %[1]s.%[2]s ADD COLUMN IF NOT EXISTS %[3]s %[4]s;`,
+			schema, TableEvent, col.Name, ddlType(col.DataType)))
+	}
+	return stmts, nil
+}
+
+// v6Statements 事件链版本：event 追加链 ID 列（correlation_id）与直接前
+// 因列（causation_id），支撑业务链事件的族追踪与因果回溯（docs/design.md
+// §9.3、ADR 0018）。沿 v2–v5 先例：语句幂等且 expand-only，一条语句恰好
+// 构造期望对象集合中的一个列对象；列可空、无默认值（NULL = 未设置），对
+// 既有行与旧二进制无害——链字段是惰性标注不是投递语义。两字段不做过滤
+// 谓词，不建索引。
+func v6Statements(schema string) ([]string, error) {
+	if err := ValidateSchema(schema); err != nil {
+		return nil, err
+	}
+	cols := EventChainVersionColumns()
 	stmts := make([]string, 0, len(cols))
 	for _, col := range cols {
 		stmts = append(stmts, fmt.Sprintf(

@@ -79,6 +79,12 @@ func TestInmemPartitionFairnessSuite(t *testing.T) {
 	eventtest.RunPartitionFairnessSuite(t, inmem.New())
 }
 
+// 事件链契约（correlation_id / causation_id 纯透传，ADR 0018）：inmem 原
+// 样随信封往返，契约套件全过。
+func TestInmemEventChainSuite(t *testing.T) {
+	eventtest.RunEventChainSuite(t, inmem.New())
+}
+
 // Inspector 查询面契约：inmem 原生实现（可选能力按类型断言探测，ADR 0005）。
 func TestInmemInspectorSuite(t *testing.T) {
 	eventtest.RunInspectorSuite(t, inmem.New())

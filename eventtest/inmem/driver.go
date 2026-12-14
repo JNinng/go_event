@@ -5,7 +5,8 @@
 // 逐面契约见 docs/api.md §4 与 docs/design.md §6。延迟事件（DeliverAt）
 // 在内存模拟同一到期判据（deliver_at <= now，ADR 0013）；合并投递
 // （CoalesceKey，同键最新一次消费）在内存模拟同一取代与下推排除口径
-// （ADR 0014）；就近唤醒为同进程 LocalWake 语义（无跨实例面）。
+// （ADR 0014）；事件链字段（CorrelationID / CausationID）纯透传、原样
+// 随信封往返（ADR 0018）；就近唤醒为同进程 LocalWake 语义（无跨实例面）。
 package inmem
 
 import (

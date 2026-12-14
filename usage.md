@@ -162,6 +162,8 @@ type Envelope[T any] struct {
     DeliverAt  time.Time // 最早投递时刻（WithDeliverAt 设置），零值 = 立即（见 §4.3）
     CoalesceKey string // 合并投递键（WithCoalesceKey 设置），空串 = 未设置（见 §4.3）
     PartitionKey string // 分区键（WithPartitionKey 设置），空串 = 未设置（见 §4.3）
+    CorrelationID string // 链 ID（WithCorrelationID / WithChain 设置），空串 = 未设置（见 §4.3）
+    CausationID string // 直接前因标识（WithCausationID / WithChain 设置），空串 = 未设置（见 §4.3）
 
     Attempts    int  // 本次投递的尝试序号（含本次）；广播恒为 0（见 §6.7）
     LastAttempt bool // 本次是否为最后一次尝试；广播恒为 false（见 §6.7）
@@ -170,6 +172,7 @@ type Envelope[T any] struct {
 
 - `ID` 建议作为 handler 的幂等键：认领消费是 at-least-once，同一事件可能被处理多次。
 - `Metadata` 由后端原样存取，库不解释其语义。
+- `CorrelationID` / `CausationID` 是事件链字段：同一条业务链的事件族共享链 ID、causation 指向直接前因；任意字符串、库不校验，纯透传（见 [§4.3](#43-发布语义)）。
 - `Attempts` / `LastAttempt` 是 core 在认领派发前注入的运行时字段（Driver 不落库）；语义与边界见 [§6.7](#67-尝试次数attempts-与-lastattempt)。
 
 ### 2.3 Codec
@@ -369,7 +372,16 @@ err = pub.PublishNoPayload(ctx, cacheFlush)
   ```
 
   位次按「同区未终态、未取代的本身份在途与可认领行」计数——洪泛键的在途工作使其后继行退位（max-min 公平），其他键排空后洪泛键照常占满并发（**单区独占积压时吞吐不降**）。空串（选项缺省）= 未设置，各行独立成区、行为与按 position FIFO 完全一致（**退化等价**——不设键零回归）。已知边界：位次只计可认领与在途行，**退避中的前驱不阻塞同区后继**（分区公平不是分区串行，「每键串行」属分区单飞、另立能力）；**广播消费不使用**（Fetch 不做交错，水位语义不变）；设键与不设键的行之间仅按位次层与 position 竞争、不保证隔离（全类型公平须各发布方一致设键）；混合版本部署下旧二进制按 position FIFO 消费——公平是调度优化不是正确性保证（ADR 0016）。与合并投递、延迟投递正交可组合：合并键塌缩积压、分区键公平调度、deliver_at 定时去抖。
-- **发布是单次 Append**：默认每次发布独立提交。业务事务内原子发布（outbox）见 [§4.4](#44-事务内发布outbox)（`AppendTx` 同样可经 `RawEnvelope.DeliverAt` 设置延迟投递、`RawEnvelope.CoalesceKey` 设置合并键、`RawEnvelope.PartitionKey` 设置分区键——取代与插入同事务，回滚则一并撤销；不返回取代计数，语义与普通发布一致）。
+- **事件链（`WithCorrelationID` / `WithCausationID` / `WithChain`）**：声明链 ID 与直接前因（ADR 0018）——correlation\_id 贯穿一条业务链上派生的全部事件（链根事件自身不设置：链根 = 链上事件的 `CorrelationID` 所指，即根事件 ID），causation\_id 指向引发本事件的那条事件。两字段任意字符串、库不校验（标注非外键，允许指向外部系统消息 ID），纯透传：不参与投递语义、不做按链查询。Handler 内再发布用 `Envelope.Chain()` 一行派生（causation = 被消费事件 ID、继承链根，父未入链则以父事件 ID 开启新链）：
+
+  ```go
+  evB.SubscribeClaim(run, func(ctx context.Context, e event.Envelope[B]) error {
+      return event.Publish(ctx, pub, evC, payloadC, event.WithChain(e.Chain()))
+  })
+  ```
+
+  跨进程断链面：A 服务消费后经 RPC 调 B 服务再发布时，由调用方把 `Chain` 两字段随请求传输、B 侧经 `WithChain` 显式重建（库不做隐式上下文传播）。已知边界：**链完整性归使用方**（漏传即断链，库不补齐不告警）；**causation\_id 不保证可解引用**（被指事件可能已过保留期清理）；与合并键 / 分区键 / deliver\_at / 元数据正交可组合。
+- **发布是单次 Append**：默认每次发布独立提交。业务事务内原子发布（outbox）见 [§4.4](#44-事务内发布outbox)（`AppendTx` 同样可经 `RawEnvelope.DeliverAt` 设置延迟投递、`RawEnvelope.CoalesceKey` 设置合并键、`RawEnvelope.PartitionKey` 设置分区键、`RawEnvelope.CorrelationID` / `RawEnvelope.CausationID` 设置事件链——取代与插入同事务，回滚则一并撤销；不返回取代计数，语义与普通发布一致）。
 - 发布成功后若注入了 `LocalWake`，会向本进程对应类型的订阅发一次非阻塞唤醒信号。
 
 ### 4.4 事务内发布（outbox）
@@ -859,6 +871,9 @@ func TestMyBackendRetention(t *testing.T) {
 | `WithDeliverAt(t)`（发布级） | 延迟投递：最早投递时刻，零值 = 立即；过去时刻等价立即（ADR 0013） | 立即可投递 |
 | `WithCoalesceKey(key)`（发布级） | 合并投递：同 (Type, key) 作用域内最新一次消费，待消费前驱被原子取代；去抖经与 `WithDeliverAt` 组合表达（ADR 0014） | 空串 = 不参与合并 |
 | `WithPartitionKey(key)`（发布级） | 分区公平：同 (Type, key) 作用域内的行构成分区，认领拾取按（分区内位次, position）交错，键级积压不挤占其他键（ADR 0016）；广播不使用 | 空串 = 各自成区（行为同无键） |
+| `WithCorrelationID(corr)`（发布级） | 事件链：声明链 ID，一条业务链的事件族共享（ADR 0018）；纯透传不校验 | 空串 = 未设置（链根） |
+| `WithCausationID(caus)`（发布级） | 事件链：声明直接前因标识，指向引发本事件的那条事件（ADR 0018）；不保证可解引用 | 空串 = 未设置（链根无前因） |
+| `WithChain(c)`（发布级） | 事件链：等价同时设置上两个选项，同字段按选项顺序后设覆盖先设；Handler 内用 `WithChain(e.Chain())` 一行传播 | 零值 Chain = 两者皆未设置 |
 | `WithMetadata(m)`（发布级） | 合并元数据 | 无 |
 | `WithMeterProvider(mp)` | 指标 provider（[§13](#13-可观测otel--slog)） | 构造期快照 `otel.GetMeterProvider()` |
 | `WithScopeName(s)` | 指标 scope 与名前缀 | `go_event` |
@@ -916,6 +931,7 @@ func TestMyBackendRetention(t *testing.T) {
 - **延迟事件投递是「不早于」**：`WithDeliverAt`（[§4.3](#43-发布语义)）保证到期前不被 Fetch / Claim 拾取，但不保证恰在该时刻投递——最坏延迟等于轮询间隔（需要更低延迟可调小 `WithPollInterval` 或用 pgxc `Wake` 的发布信号）。延迟事件与广播消费的组合有**水位越过边界**（[§5.2](#52-语义)）：延迟行可能被其后发布的即时行推过水位而永久漏广播——定时必达的延迟事件（提醒、定时任务类）用认领消费。保留窗口自可投递时刻起算（[§8.5](#85-保留窗口与惰性清理)），投递后的消费路径仍需窗口覆盖。
 - **合并投递是优化不是正确性保证**：`WithCoalesceKey`（[§4.3](#43-发布语义)）只对「无任何认领行的待消费前驱」生效——活跃租约 / 退避中 / 待接管 / 终态前驱不取代，新事件照常排队；同键并发发布不互斥（短窗可能并存）；混合版本部署下旧二进制照常消费被取代行。多实例应同版本部署；需要「恰好一次」语义仍靠 handler 幂等。被取代行照常占 position，HeadPosition / 广播基线与认领重放口径不变；superseded 行照常参与保留期清理。
 - **分区公平的适用与成本**：`WithPartitionKey`（[§4.3](#43-发布语义)）解决「同类型内单一业务键积压挤占其他键」；全类型公平要求各发布方一致设键（设键与不设键的行之间仅按位次层与 position 竞争）；退避中的前驱不阻塞同区后继——分区公平**不提供每键串行**，需要「同键同一时刻至多一个在处理」的约束属分区单飞、另行评估。成本口径：拾取的秩计算需枚举该类型全部可认领与在途行（健康系统积压小可忽略）；持续超大积压时优先用合并投递塌缩积压或按静态热点拆分类型，而不是依赖本能力硬扛（ADR 0016 §5）。混合版本部署下旧二进制按 position FIFO 消费——多实例应同版本部署。
+- **事件链的完整性边界**：`WithCorrelationID` / `WithCausationID` / `WithChain`（[§4.3](#43-发布语义)）是纯透传标注（ADR 0018）——链完整性归使用方：Handler 内再发布漏带 `WithChain(e.Chain())` 即断链，库不补齐不告警；跨进程（RPC 后由另一服务发布）需自行携带 `Chain` 两字段并在对端重建；causation\_id 是标注不是外键——被引用事件可能已按保留期清理，不保证可解引用；字段不参与投递语义、不做按链查询（按 `correlation_id` 查事件族需业务侧存储或日志聚合，后续查询能力另立 ADR）；混合版本部署下旧二进制照常发布与消费，仅链字段随信封往返丢失——多实例应同版本部署。
 - **outbox 事件与广播的组合边界**：事务内发布（[§4.4](#44-事务内发布outbox)）的事件可能被并发提交的更大 position 越过广播水位而**永久漏投**（ADR 0012）；outbox 模式下承载业务事实的事件应走认领消费，广播订阅只接受「漏掉可容忍」的通知类事件。`AppendTx` 不发射库侧观测（发射点在提交前，与回滚后的事实可能矛盾）——业务事务的成败指标在调用方自己的提交点计量；惰性清理不落入调用方事务，事件行仍受保留窗口约束。
 - **幂等**：认领消费一定按 at-least-once 设计 handler，以事件 ID 为幂等键。
 - **显式 ID 去重是全局的**：ID 全局唯一，不同事件类型必须使用带类型前缀的业务键；跨类型复用同一 ID 会静默丢弃第二个 payload。去重边界由存储保证，进程内锁不能跨实例去重。

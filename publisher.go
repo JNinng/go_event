@@ -99,6 +99,10 @@ type publishConfig struct {
 	// partitionKey 是分区键声明（WithPartitionKey，ADR 0016）；空串 =
 	// 未设置，各自独立成区。
 	partitionKey string
+	// correlationID / causationID 是事件链字段声明（WithCorrelationID /
+	// WithCausationID / WithChain，ADR 0018）；空串 = 未设置。
+	correlationID string
+	causationID   string
 }
 
 // WithEventID 显式指定事件 ID，优先于 IDGenerator；空串非法，
@@ -155,6 +159,39 @@ func WithPartitionKey(key string) PublishOption {
 	return func(c *publishConfig) { c.partitionKey = key }
 }
 
+// WithCorrelationID 声明链 ID（ADR 0018）：同一条业务链上派生的全部事件
+// 共享同一值；链根事件自身不设置（选项缺省空串 = 未设置），链根 = 链上
+// 事件的 CorrelationID 所指（即根事件 ID）。任意字符串、库不校验（标注
+// 非外键，允许指向外部系统消息 ID）。纯透传字段：不参与投递语义，仅随
+// 信封落库透传。Handler 内再发布通常用 WithChain 一行完成派生；本选项
+// 用于链外重建——如跨进程入口把上游链值接到本库事件上。
+func WithCorrelationID(corr string) PublishOption {
+	return func(c *publishConfig) { c.correlationID = corr }
+}
+
+// WithCausationID 声明直接前因的标识（ADR 0018）：指向引发本事件的那条
+// 事件。任意字符串、库不校验，且不保证可解引用（被指事件可能已过保留期
+// 清理）。空串（选项缺省）= 未设置（链根事件无前因）。
+func WithCausationID(caus string) PublishOption {
+	return func(c *publishConfig) { c.causationID = caus }
+}
+
+// WithChain 声明事件链字段（ADR 0018）：等价同时设置 WithCorrelationID
+// 与 WithCausationID；与两者同字段按选项顺序后设覆盖先设。零值 Chain =
+// 两者皆未设置。Handler 内再发布的一行传播形态：
+//
+//	Publish(ctx, p, evB, payloadB, event.WithChain(e.Chain()))
+//
+// 其中 e.Chain() 以被消费事件为直接前因派生：causation = 父事件 ID、继
+// 承链根，父未入链则以父事件 ID 开启新链。跨进程场景由调用方把 Chain 两
+// 字段随请求传输、对端显式重建（库不做隐式上下文传播）。
+func WithChain(ch Chain) PublishOption {
+	return func(c *publishConfig) {
+		c.correlationID = ch.CorrelationID
+		c.causationID = ch.CausationID
+	}
+}
+
 // Publish 发布实现：ID 与 OccurredAt 缺省自动填充（design.md §6）。
 // 显式 WithEventID 优先于 IDGenerator；空串返回 ErrEmptyEventID。
 // 事件侧糖 Event[T].Publish 委托到此。
@@ -182,14 +219,16 @@ func Publish[T any](ctx context.Context, p *Publisher, ev Event[T],
 		return err
 	}
 	raw := RawEnvelope{
-		ID:           id,
-		Type:         ev.Name,
-		Payload:      encoded,
-		Metadata:     cfg.metadata,
-		OccurredAt:   time.Now().UTC(),
-		DeliverAt:    cfg.deliverAt,    // 零值 = 立即可投递（WithDeliverAt 缺省）
-		CoalesceKey:  cfg.coalesceKey,  // 空串 = 未设置（WithCoalesceKey 缺省）
-		PartitionKey: cfg.partitionKey, // 空串 = 未设置（WithPartitionKey 缺省）
+		ID:            id,
+		Type:          ev.Name,
+		Payload:       encoded,
+		Metadata:      cfg.metadata,
+		OccurredAt:    time.Now().UTC(),
+		DeliverAt:     cfg.deliverAt,     // 零值 = 立即可投递（WithDeliverAt 缺省）
+		CoalesceKey:   cfg.coalesceKey,   // 空串 = 未设置（WithCoalesceKey 缺省）
+		PartitionKey:  cfg.partitionKey,  // 空串 = 未设置（WithPartitionKey 缺省）
+		CorrelationID: cfg.correlationID, // 空串 = 未设置（WithChain 缺省，ADR 0018）
+		CausationID:   cfg.causationID,   // 空串 = 未设置（WithChain 缺省，ADR 0018）
 	}
 	start := time.Now()
 	res, err := p.drv.Append(ctx, raw)
