@@ -7,9 +7,9 @@
 // docs/api.md。必选接口面只有 Driver 一个（单次原子操作，最小缝合点），
 // 全部编排逻辑在本包的 Runner 完成；延迟投递、合并投递、分区公平与
 // 事件链（WithDeliverAt / WithCoalesceKey / WithPartitionKey /
-// WithChain：定时投递、同键最新一次消费、认领拾取按分区内位次交错、
-// 业务链事件族的链 ID 与直接前因标注——Chain / Envelope.Chain 一行派生）
-// 为信封可选字段、全后端同形实现；查询面 Inspector、管理面 Admin、事务
-// 性入队与跨实例唤醒为可选面，按能力探测或后端构造接入；依赖经构造函
-// 数显式注入，无包级可变状态。
+// WithCorrelationID / WithCausationID / WithChain：定时投递、同键最新
+// 一次消费、认领拾取按分区内位次交错、业务链事件族的链 ID 与直接前因
+// 标注——Chain / Envelope.Chain 一行派生）为信封可选字段、全后端同形
+// 实现；查询面 Inspector、管理面 Admin、事务性入队与跨实例唤醒为可选面，
+// 按能力探测或后端构造接入；依赖经构造函数显式注入，无包级可变状态。
 package event

@@ -1443,6 +1443,16 @@ func RunCoalescingSuite(t *testing.T, newDriver func(*testing.T) event.Driver,
 // 本套件。
 func RunPartitionFairnessSuite(t *testing.T, d event.Driver)
 
+// RunEventChainSuite 运行事件链契约（correlation_id / causation_id 纯透
+// 传，design.md §9.3、ADR 0018）：信封字段广播与认领两路原样往返、空串
+// = 未设置零回归（NULL 往返等价，未设链行为与既有契约一致）、Chain 派
+// 生三分支（继承链根 / 链根降级 / causation 恒为父 ID）、发布选项装配与
+// 选项顺序（WithChain 与 WithCorrelationID / WithCausationID 同字段按顺
+// 序后设覆盖先设）、与合并键 / 分区键 / 延迟 / 元数据组合正交（含同合并
+// 键取代交互与认领路）。d 为构造好的 Driver，nil Fatal 终止——核心语义
+// 全后端同形实现，必须全过本套件。
+func RunEventChainSuite(t *testing.T, d event.Driver)
+
 // RunInspectorSuite 运行只读查询面 event.Inspector 的契约测试
 // （design.md §6/§9.2）：三类查询与 Claim/Fail/Complete 落库事实比对。
 // d 须实现 event.Inspector（inmem 原生实现；Postgres 后端的 Driver 同时
