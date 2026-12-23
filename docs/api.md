@@ -306,7 +306,7 @@ type Driver interface {
     // CoalesceKey) 作用域内无任何认领行的事件行，处理中 / 等退避 / 租约
     // 过期待接管 / 终态行均不取代；被取代行照常占 position，Fetch /
     // Claim 不再返回。返回 AppendResult 汇总本次落库事实（取代行数），
-    // 供观测面计量（design.md §9.2）；错误时返回零值 AppendResult。
+    // 供观测面计量（design.md §6、ADR 0014）；错误时返回零值 AppendResult。
     Append(ctx context.Context, e RawEnvelope) (AppendResult, error)
 
     // Fetch 广播消费读取：Type 匹配且 Position 严格大于 q.After 的行，
@@ -366,7 +366,7 @@ type Driver interface {
 请求/响应类型：
 
 ```go
-// AppendResult 一次 Append 的落库事实汇总（design.md §9.2、ADR 0014）：
+// AppendResult 一次 Append 的落库事实汇总（design.md §6、ADR 0014）：
 // Superseded 为本次原子取代（置 superseded）的同键待消费前驱行数。
 // 重复 Append 同 ID（幂等冲突）与未设置 CoalesceKey 的 Append 恒为 0；
 // 计数与落库事实严格一致，可经 Inspector.CountStates 的 Superseded 档
@@ -395,7 +395,7 @@ type ClaimQuery struct {
     Now          time.Time     // 租约过期、退避与延迟投递（deliver_at）判据的时钟，由 core 下推
 }
 
-// ClaimResult 一次认领轮的结果与落库事实汇总（design.md §9.2、ADR 0011、ADR 0017）。
+// ClaimResult 一次认领轮的结果与落库事实汇总（design.md §5.3、ADR 0011、ADR 0017）。
 // 计数与落库状态严格一致，供观测面计量与 Inspector 对账。
 type ClaimResult struct {
     Leases               []Lease           // 本次发放的租约（至多 q.Limit 条；批次内顺序不承诺）
@@ -571,7 +571,7 @@ func WithBackoff(b Backoff) SubscribeOption             // 缺省 ExponentialBac
 func (r *Runner) Start(ctx context.Context) error
 
 // Stop 优雅停机：停止认领/拉取，等待在途 handler 与 dead-letter 钩子跑完
-// （design.md §9.1、ADR 0017）。在途回调的 ctx 不因停机取消（停机不把在途事件
+// （design.md §5.3、ADR 0017）。在途回调的 ctx 不因停机取消（停机不把在途事件
 // 记为失败）；Stop 的 ctx 超时是调用方兜底。
 func (r *Runner) Stop(ctx context.Context) error
 
@@ -923,7 +923,7 @@ func WithObserver(o Observer) Option            // 缺省无观察者（当前�
 
 ### 2.10 Inspector（只读查询面，可选）
 
-查询面与运行面分离（design.md §6/§9.2）：`Inspector` 不进入 `Driver`
+查询面与运行面分离（design.md §6）：`Inspector` 不进入 `Driver`
 契约，只读、不参与认领/完成路径；调用方按能力探测接入——对后端 Driver
 做 `event.Inspector` 类型断言，或经后端 `NewInspector` 显式构造（与
 `Driver` 共享连接与命名空间选项）。可选拓展接口 + 能力探测的模式见
@@ -1114,7 +1114,7 @@ postgrec 为 `*sql.Tx`、inmem 为包内缓冲事务——core 接口只能以 `
   ——回滚则取代一并撤销，前驱照常待消费。`AppendTx` 不返回取代计数
   （与「不返回 position」同一边界：取代随提交才生效，提交前的计数与
   回滚后的事实可能矛盾）。
-- **广播位置边界（ADR 0006 重审定稿，ADR 0012 §2）**：就近唤醒信号不
+- **广播位置边界（ADR 0006、ADR 0012 §2）**：就近唤醒信号不
   覆盖事务内发布（提交后由下一个轮询周期拉取/认领）；并发提交的更大
   position 会把广播内存水位推过晚提交的行，该行对在途广播实例永久漏投
   ——「Start 后发布的事件必然可投递」仅对普通 Publish 路径成立（单语句
@@ -1382,7 +1382,7 @@ func WithAdminLockWait(d time.Duration) Option
 ```go
 package eventtest // github.com/jninng/go_event/eventtest
 
-// RunSuite 运行全套契约测试（design.md §9.1 列举的全部语义）。
+// RunSuite 运行全套契约测试（design.md §5/§6 约定的全部语义）。
 // 新后端必须全过；语义即测试。d 须实现 ClaimStateReader
 // （错误摘要落库事实是 Driver 契约的一部分）。
 func RunSuite(t *testing.T, d event.Driver)
@@ -1411,13 +1411,13 @@ type ClaimStateReader interface {
 func RunRetentionSuite(t *testing.T, newDriver func(*testing.T) event.Driver)
 
 // RunDelayedDeliverySuite 运行延迟事件契约（deliver_at 定时投递，
-// design.md §9.2、ADR 0013）：零值立即可投递（既有行为回归）、过去时刻
+// design.md §6、ADR 0013）：零值立即可投递（既有行为回归）、过去时刻
 // 等价立即、未到期行不满足 Fetch / Claim 下推条件、恰好到期边界（时钟
 // 注入，含到时刻本身）、信封 DeliverAt 原样透传、延迟行与广播水位的
 // 组合边界（水位越过即不再广播、认领不受影响）。
 func RunDelayedDeliverySuite(t *testing.T, d event.Driver)
 
-// RunCoalescingSuite 运行合并投递契约（同键最新一次消费，design.md §9.2、
+// RunCoalescingSuite 运行合并投递契约（同键最新一次消费，design.md §6、
 // ADR 0014）：latest-wins 计数与双模式排除（Fetch / Claim 均只见最新行）、
 // 广播水位越过与 HeadPosition 锚定、新消费者身份跳过、保守取代范围
 // （活跃租约 / 退避 / 过期租约 / 终态前驱不取代，新事件照常排队）、
@@ -1432,7 +1432,7 @@ func RunCoalescingSuite(t *testing.T, newDriver func(*testing.T) event.Driver,
     beginTx func(*testing.T, event.Driver) TxSession)
 
 // RunPartitionFairnessSuite 运行分区公平认领契约（拾取按（分区内位次,
-// position）交错，design.md §9.3、ADR 0016）：退化等价（无键 = position
+// position）交错，design.md §6、ADR 0016）：退化等价（无键 = position
 // FIFO）、洪泛键不挤占（热键积压在前、受害键队首进有限批次）、交错排空
 // 序（位次层内按 position、层间轮转）、单区独占占满限额（吞吐不降）、
 // 无键行各自独立成区、资格边界（被取代 / 延迟 / 终态 / 在途行不进秩窗口
@@ -1444,7 +1444,7 @@ func RunCoalescingSuite(t *testing.T, newDriver func(*testing.T) event.Driver,
 func RunPartitionFairnessSuite(t *testing.T, d event.Driver)
 
 // RunEventChainSuite 运行事件链契约（correlation_id / causation_id 纯透
-// 传，design.md §9.3、ADR 0018）：信封字段广播与认领两路原样往返、空串
+// 传，design.md §6、ADR 0018）：信封字段广播与认领两路原样往返、空串
 // = 未设置零回归（NULL 往返等价，未设链行为与既有契约一致）、Chain 派
 // 生三分支（继承链根 / 链根降级 / causation 恒为父 ID）、发布选项装配与
 // 选项顺序（WithChain 与 WithCorrelationID / WithCausationID 同字段按顺
@@ -1454,14 +1454,14 @@ func RunPartitionFairnessSuite(t *testing.T, d event.Driver)
 func RunEventChainSuite(t *testing.T, d event.Driver)
 
 // RunInspectorSuite 运行只读查询面 event.Inspector 的契约测试
-// （design.md §6/§9.2）：三类查询与 Claim/Fail/Complete 落库事实比对。
+// （design.md §6）：三类查询与 Claim/Fail/Complete 落库事实比对。
 // d 须实现 event.Inspector（inmem 原生实现；Postgres 后端的 Driver 同时
 // 实现该接口），探测失败按 ClaimStateReader 先例 Fatal 终止——提供查询面
 // 的后端必须全过本套件。
 func RunInspectorSuite(t *testing.T, d event.Driver)
 
-// RunAdminReplaySuite 运行管理面 Admin 重放的契约测试（design.md §5.3/
-// §9.2、ADR 0010）：重放后可再认领并完成、重试计数归零与循环重放、
+// RunAdminReplaySuite 运行管理面 Admin 重放的契约测试（design.md §5.3、
+// ADR 0010）：重放后可再认领并完成、重试计数归零与循环重放、
 // done/active/retrying/未知键无效果且判别统一、last_error 保留与
 // failed_at 清空（经 ClaimStateReader 断言）、并发重放恰好一次生效、
 // 被接管后迟到重放不污染新属主行、互斥锁占用期间锁超时且行不变/
@@ -1838,7 +1838,7 @@ func TestVectorizeFlow(t *testing.T) {
 | 广播水位内存维护、只进不退（§5.2、ADR 0004/0006）  | `RawEnvelope.Position` + `FetchQuery.After`，core 内存持有                        |
 | 按类型轮询限额（§5.4）                      | 每 Type 单次 Fetch/Claim + `WithFetchLimit`                                     |
 | 认领互斥、接管计入重试（§5.3、ADR 0006）         | `Claim` 语义注释 + `Lease.Attempts` + `ClaimQuery.RetryLimit`（达上限的接管置 failed）    |
-| 接管计数与终态计数可见（§9.2、ADR 0011）           | `Claim` 返回 `ClaimResult{Leases, Takeovers, TerminalFailed}`（与落库事实一致）+ `<scope>.claim.takeover` / `.terminal_failed` 指标 + `ObserverV4.OnClaim`   |
+| 接管计数与终态计数可见（§5.3、ADR 0011）           | `Claim` 返回 `ClaimResult{Leases, Takeovers, TerminalFailed}`（与落库事实一致）+ `<scope>.claim.takeover` / `.terminal_failed` 指标 + `ObserverV4.OnClaim`   |
 | 心跳、最大处理时长、超时停续（§5.3、ADR 0006）      | `HeartbeatRequest` + `WithLease/WithHeartbeat/WithMaxProcessing`             |
 | 迟到 Complete/Fail 不生效（CAS，ADR 0006） | `LeaseToken` + Complete/Fail CAS 不命中静默 nil                                   |
 | 重试上限 + 递增退避（§5.3、ADR 0006）         | `FailRequest.RetryLimit/Backoff`（Driver 内原子完成）+ `WithRetryLimit/WithBackoff` |

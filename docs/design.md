@@ -95,7 +95,7 @@ core：编排层（poll 循环、心跳、重试上限、就近唤醒、并发�
 - **观测策略**：日志走 stdlib `slog`，指标走
   `go.opentelemetry.io/otel/metric` 并跟随全局装配（未配置时 otel 全局
   provider 即 noop，热路径零开销）；类型化 `Observer` 为纯旁路。库直接
-  持有 otel 依赖，不设 `Metrics` 适配接口（见 ADR 0008、§9.1）。
+  持有 otel 依赖，不设 `Metrics` 适配接口（见 ADR 0008 与 §6「可观测」行）。
 - **强类型与无参事件并存**：泛型声明式事件（`Declare[T](name)`）提供强类型
   生产/消费，payload 编解码默认 JSON、可插拔 codec；无参事件是
   `Declare[NoPayload]` 的快捷形态。Type 名是认领与路由的稳定标识，改名即
@@ -144,13 +144,13 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
   事务性入队（outbox）把窗口放大为常态：并发提交的更大 position 会把
   内存水位推过晚提交的行，该行对所有在途广播实例永久不可见（重启实例
   的基线锚定同样不含）——事务内发布下的广播投递为尽力而为，认领消费
-  不受影响（Claim 直接查库，晚提交行最迟在下一次认领轮次可见；重审定稿
-  见 [ADR 0012](adr/0012-outbox-transactional-append-and-broadcast-ordering.md)
+  不受影响（Claim 直接查库，晚提交行最迟在下一次认领轮次可见；见
+  [ADR 0012](adr/0012-outbox-transactional-append-and-broadcast-ordering.md)
   与 §6 表格「事务入队（可选）」行）。同源边界还有**延迟行被水位越过**
-  （§9.2「延迟事件」）：延迟行占用 position，其后的即时行会把水位推过它
+  （[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）：延迟行占用 position，其后的即时行会把水位推过它
   ——延迟行到期后不再有广播可见性，需要定时必达用认领消费
   （[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）。
-  同源边界还有**被取代行**（§9.2「合并投递」）：superseded 行照常占
+  同源边界还有**被取代行**（[ADR 0014](adr/0014-coalescing-delivery.md)）：superseded 行照常占
   position，下推条件直接排除——水位一次性越过，被取代行不再有广播可见性
   （HeadPosition / 基线锚点口径不变）。
 - 投递语义为尽力而为：handler 失败仅记日志并跳过，不重试、不阻塞、不设
@@ -188,7 +188,7 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
   （细节见 [ADR 0006](adr/0006-broadcast-fire-and-forget-and-claim-retry.md)）。
   接管与 Fail 重试在重试计数中不可区分（`Attempts` 混合两者），接管专属
   的事实由 `Claim` 随轮返回：`ClaimResult.Takeovers` / `.TerminalFailed`
-  与落库事实一致（§9.2、[ADR 0011](adr/0011-claim-result-and-takeover-counting.md)）。
+  与落库事实一致（[ADR 0011](adr/0011-claim-result-and-takeover-counting.md)）。
 - 一个事件可被 N 种 consumer\_type 各消费一次；同类型**同一时刻至多一个活跃
   租约**。租约过期被接管后，若旧实例仍存活（如慢 handler 被误接管），可能
   出现并发重复处理——整体投递语义仍是 at-least-once，不承诺恰好一次。
@@ -201,6 +201,9 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
 - Complete/Fail 以**持有租约为前提**（对租约属主做条件更新）：租约过期或
   已被接管后，旧实例迟到的 Complete/Fail 不生效，不得递增 claim\_count 或
   覆盖新属主的认领状态（写进契约测试）。
+- **终态处置钩子**（[ADR 0017](adr/0017-dead-letter-hook.md)）：显式 Fail
+  终态与租约过期接管终态两条路径由 Runner 触发 `WithDeadLetterHandler`
+  （独立 goroutine、best-effort，纳入 `Stop` 优雅等待）。
 - **失败摘要落库**（[ADR 0009](adr/0009-error-summary-persistence.md)）：
   `event_claim` 留存 `last_error`（错误摘要）与 `failed_at`（终态时刻）。
   错误文本按不可信输入处理，口径为：移除全部 Unicode 控制字符（Cc 类，
@@ -239,7 +242,7 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
   故障不折叠为 ok=false。
 - 终态是（事件 × consumer\_type）粒度：`done`/`failed` 仅对该身份自身生效，
   终态事件不参与该身份的常规认领（done 幂等不可逆；failed 经管理面手工
-  重放，见上文与 §9.2）；新增 consumer\_type 重放全部窗口内历史——含其他身份
+  重放，见上文）；新增 consumer\_type 重放全部窗口内历史——含其他身份
   已 done/failed 的事件，各身份消费彼此独立。
 - 完成状态上游可查。适合任务类副作用（需要完成追踪与失败重试）。
 - 保留窗口是认领语义的硬边界：滞留超窗且无活跃租约的行会被清理（§5.2），
@@ -261,10 +264,11 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
 - 广播消费的已读水位由 core 按订阅类型在内存中维护并在 Fetch 时下推，只进
   不退，不在存储侧簿记。
 - 单类型洪泛会饿死其他类型：编排按类型轮询限额取数。认领侧每轮有效批
-  大小为 `min(WithFetchLimit, 空闲并发槽位)`；无空闲槽位时不发起认领。
-  类型内的键级倾斜由分区公平拾取救济（§5.3、
-  [ADR 0016](adr/0016-partition-fair-claim.md)）——两级公平正交：类型级
-  由编排轮询承载，键级由拾取窗口交错承载。
+  大小为 `min(WithFetchLimit, 空闲并发槽位)`；无空闲槽位时不发起认领；
+  不设超越并发槽位的本地预取缓冲（未派发租约空转过期，且会破坏优雅停机
+  与合并投递取代窗口 / 分区公平）。类型内的键级倾斜由分区公平拾取救济
+  （§5.3、[ADR 0016](adr/0016-partition-fair-claim.md)）——两级公平正交：
+  类型级由编排轮询承载，键级由拾取窗口交错承载。
 - 通配订阅（消费全量）基线不允许，订阅必须显式列出类型。
 
 ### 5.5 就近消费
@@ -291,7 +295,7 @@ Start 前注册的订阅由 Start 统一装配并锚定基线，启动后注册�
 | 可观测    | otel 指标 + slog + Observer     | 跟随全局装配（未配置 noop 静默，热路径只打点不打日志）；core 计量 driver 操作与消费编排，后端计量迁移生命周期与管理面写操作（`<scope>.migrate` 与 `<scope>.admin.replay`，发射点各自单一，无重复计量）；类型化 Observer 纯旁路（同步回调、库内 recover）；见 ADR 0008 与 api.md §2.9 |
 | 延迟投递    | RawEnvelope.DeliverAt          | 定时投递（[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）：最早投递时刻随信封落库（零值=立即），Fetch / Claim 下推 `deliver_at <= now`（判据时钟由 core 随 FetchQuery.Now / ClaimQuery.Now 下推，过滤在单条操作内完成，ADR 0004）；保留窗口自可投递时刻起算（COALESCE(deliver_at, occurred_at)）——延迟行不因「等待投递」被清理；HeadPosition / position 语义不变；**广播组合边界**：延迟行可被水位越过而不再投递（§5.2），需要定时必达用认领消费；经 Publish 的 `WithDeliverAt` 与事务性入队的 `RawEnvelope.DeliverAt` 均可设置 |
 | 合并投递    | RawEnvelope.CoalesceKey        | 同键最新一次消费（[ADR 0014](adr/0014-coalescing-delivery.md)）：合并键随信封落库（空串=NULL，未设置），作用域为 (Type, key)、与事件 ID 正交（重复 Append 同 ID 不触发取代——幂等与合并正交）；Append 单条 CTE 原子「置同键待消费前驱 superseded + 插入新行」（v1 保守取代范围：仅无任何认领行的待消费前驱，处理中 / 等退避 / 租约过期待接管 / 终态行不动，新事件照常排队）；Fetch / Claim 下推排除被取代行——广播水位直接越过、认领不发放、新消费者身份同样跳过（superseded 是事件行属性）；HeadPosition / position 语义不变（被取代行照常占 position）；被取代的延迟行永不到期投递；superseded 行照常参与保留期清理；窗口语义不内建——去抖经与 `WithDeliverAt` 组合表达（合并键 + deliver_at = now + 静默期，每次新发布自带基线，须每次发布新 ID）；取代行数随 `Driver.Append` 的 `AppendResult` 返回（与落库事实一致），core 发射 `<scope>.append.supersede` 计数；`AppendTx` 的取代与插入同事务（不返回计数，ADR 0012 边界不变）；Postgres 后端为版本计划 v4 加列 `event.coalesce_key` / `event.superseded_at`（expand-only，混合版本下旧二进制照常消费被取代行——合并是优化不是正确性保证） |
-| 分区公平    | RawEnvelope.PartitionKey       | 认领拾取按（分区内位次, position）交错（[ADR 0016](adr/0016-partition-fair-claim.md)）：分区键随信封落库（空串=NULL，未设置），作用域 (Type, key)、与事件 ID 与合并键正交，经 Publish 的 `WithPartitionKey` 与事务性入队的 `RawEnvelope.PartitionKey` 均可设置；位次在「同区未终态、未取代的本身份在途与可认领行」中按 position 计数——洪泛键的在途工作使其后继行退位，其他键队首（rank-1）优先（max-min 公平），单区独占积压仍占满批次限额（吞吐不降）；无键行各自独立成区，全表无键时与 position FIFO 完全一致（退化等价）；退避中的前驱不阻塞同区后继（分区公平不是分区串行——每键串行属分区单飞、另立能力）；批次成员构成遵循交错、批次内返回顺序不承诺；广播消费不使用（Fetch 不做交错，水位与 position 语义不变）；Postgres 后端为版本计划 v5 加列 `event.partition_key`（expand-only、不建索引——分区键不是过滤谓词；混合版本下旧二进制按 position FIFO 消费——公平是调度优化不是正确性保证）；成本口径：秩窗口需枚举全部可认领与在途行，超大积压先合并投递或类型拆分（§9.3） |
+| 分区公平    | RawEnvelope.PartitionKey       | 认领拾取按（分区内位次, position）交错（[ADR 0016](adr/0016-partition-fair-claim.md)）：分区键随信封落库（空串=NULL，未设置），作用域 (Type, key)、与事件 ID 与合并键正交，经 Publish 的 `WithPartitionKey` 与事务性入队的 `RawEnvelope.PartitionKey` 均可设置；位次在「同区未终态、未取代的本身份在途与可认领行」中按 position 计数——洪泛键的在途工作使其后继行退位，其他键队首（rank-1）优先（max-min 公平），单区独占积压仍占满批次限额（吞吐不降）；无键行各自独立成区，全表无键时与 position FIFO 完全一致（退化等价）；退避中的前驱不阻塞同区后继（分区公平不是分区串行——每键串行属分区单飞、另立能力）；批次成员构成遵循交错、批次内返回顺序不承诺；广播消费不使用（Fetch 不做交错，水位与 position 语义不变）；Postgres 后端为版本计划 v5 加列 `event.partition_key`（expand-only、不建索引——分区键不是过滤谓词；混合版本下旧二进制按 position FIFO 消费——公平是调度优化不是正确性保证）；成本口径：秩窗口需枚举全部可认领与在途行，超大积压先合并投递或类型拆分（[ADR 0016](adr/0016-partition-fair-claim.md)） |
 | 事件链    | RawEnvelope.CorrelationID / CausationID | 业务链事件的族追踪与因果回溯（[ADR 0018](adr/0018-event-chain.md)）：链 ID correlation\_id 一条业务链的事件族共享（链根自身不设置——链根 = 链上事件的 correlation\_id 所指，即根事件 ID）、直接前因 causation\_id 指向引发本事件的那条事件；两字段随信封落库（空串=NULL，未设置）、广播与认领两路同形透传，任意字符串不校验（标注非外键，允许指向外部系统消息 ID；引用行可能已过保留期清理，不保证可解引用）；机制零耦合：不参与 Append / Fetch / Claim / HeadPosition 语义与保留期清理，不做过滤谓词、不建索引、不做 Inspector 查询（后续按链查询另立 ADR，以本字段与落库形态为前置且兼容）；便捷派生 `Chain` / `Envelope.Chain()` / `WithChain`：Handler 再发布一行完成传播（causation=父 ID、继承链根，父未入链以父 ID 为新链根），库不做自动传播（显式选项、无隐式上下文；跨进程由调用方携带 Chain 值、对端 WithChain 重建）；与合并键 / 分区键 / deliver\_at / 元数据正交（`WithChain` 与同字段选项按顺序后设覆盖先设）；Postgres 后端为版本计划 v6 加列 `event.correlation_id` / `event.causation_id`（expand-only、不建索引；混合版本下旧二进制照常发布与消费，仅链字段随信封往返丢失——标注非保证）；契约套件 `RunEventChainSuite` + `RunSuite` 信封字段用例覆盖链字段直达 handler |
 | 跨实例唤醒（可选） | pgxc Wake                    | 低延迟唤醒（[ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)）：仅信号、不承载投递保证（ADR 0003 边界不变，错过的信号由周期 poll 兜底）。pgxc 原生 LISTEN/NOTIFY——发布侧 INSERT 经 CTE 发 `pg_notify`（仅实际插入行时；通道与 payload 只带 schema 名，不带事件内容；随事务提交可见，事务性入队的信号在提交时刻发出），订阅侧 `Wake` 专用连接 LISTEN `go_event_wake_<schema>`（前缀 + 全名超 63 字节的 schema 走确定性哈希通道名，两侧同源派生必然一致，任意合法 schema 都有通道）、断线有界退避重连，`Bind(*event.LocalWake)` 桥接为 `NotifyAll` 信号（跨实例信号触发本地已挂起的 Fetch/唤醒等待）；postgrec 退化轮询（database/sql 无驱动无关的 LISTEN 接入）；inmem 无跨实例面（同进程 LocalWake 已覆盖） |
 
@@ -412,193 +416,22 @@ RabbitMQ、Kafka 排除）见 [ADR 0005](adr/0005-backend-capability-boundary.md
 
 ## 9. 能力路线
 
-按能力组织。
+仅列未落地规划项，按优先级组织；已落地能力的语义与契约见 §5、§6、§8
+与各 ADR（§6 能力面表格为总览）。
 
-### 9.1 基线能力（P0）
+### 9.1 生产化（P1）
 
-- **事件生产**：强类型（`Declare[T]`）/无参（`NoPayload`）两种载荷形态发布；
-  发布侧唯一事件 ID（可插拔生成器；可显式指定 ID，优先于生成器），ID 全局
-  唯一、业务键须按类型加前缀后才能当 ID 用；元数据块透传（trace\_id）。
-- **广播消费**：发完即忘、上游无感——无存储侧簿记，已读水位存于实例内存；
-  只处理订阅启动后发布的事件，停机期间事件不补投；handler 失败仅记日志
-  跳过，不重试、不保序；每个活跃实例各自独立收取全部事件（广播）。
-- **认领消费**：按消费者身份（构造默认 + 订阅覆盖）抢锁认领（无主或租约过期
-  行）、租约有效期、自动心跳续租（最大处理时长内）、done/failed 终态、失败
-  重试有上限且按退避重认领（租约过期被接管同样计入）；每事件 × 每类型同一
-  时刻至多一个活跃租约（整体 at-least-once，不承诺恰好一次）；迟到的
-  Complete/Fail 不生效；终态为（事件 × 消费者身份）粒度，新增身份重放全部
-  窗口内历史（含其他身份已终态的事件）；handler 可从信封读到尝试序号与
-  最后一次尝试标记（广播恒为 0/false，接管即置 failed 的路径不投递最后一次）。
-- **消费编排**：认领消费多身份承载、需求驱动拉取（按类型轮询限额，防单类型
-  洪泛饿死其他类型）、并发度控制、优雅停机（停领在途跑完）；认领每轮有效
-  批大小为 `min(WithFetchLimit, 空闲并发槽位)`，无空闲槽位时不认领；派发前
-  由 core 按租约尝试序号与订阅 RetryLimit 注入 Attempts/LastAttempt；订阅
-  全生命周期可注册（Stop 前），启动后动态注册即时生效——广播基线锚定于
-  注册调用、认领对齐 §5.1 新身份口径（[ADR 0015](adr/0015-dynamic-subscription-registration.md)）。
-- **就近消费**：同进程发布唤醒本实例立即拉取/认领（仅信号，不跳过存储）。
-- **可观测**：日志走 stdlib `slog`，指标走 `go.opentelemetry.io/otel/metric`
-  并跟随全局装配（未配置时 otel 全局 provider 即 noop，热路径零开销）；
-  core 计量 driver 操作与消费编排（含认领侧接管与终态计数，
-  `<scope>.claim.takeover` / `<scope>.claim.terminal_failed`），后端计量
-  迁移生命周期（单一发射点）；类型化 `Observer` 为纯旁路（同步回调、
-  库内 recover）。见 ADR 0008、
-  [ADR 0011](adr/0011-claim-result-and-takeover-counting.md) 与
-  [api.md §2.9](api.md)。
-- **Postgres 后端**：event / event\_claim 两表、幂等版本计划 DDL、SKIP LOCKED
-  认领、惰性清理（资格：超窗且无活跃租约，无论状态；保留窗口可配，历史
-  重放仅限窗口内，认领消费窗口须覆盖最坏重试路径）。
-- **持久结构初始化与迁移三模式**：`Create`（缺省，首次操作持迁移锁幂等
-  应用版本计划全量语句；升级随部署隐式发生）/ `Verify`（只读校验）/
-  `None`（不建不校验）；`Create` 做基线接管校验，定义冲突返回差异错误、
-  不自动修复；`Statements`/`SQL` 导出计划全量语句与含锁手工脚本；
-  能力声明（`Capabilities`）用于契约测试与文档判定；运行期无 DDL 权限
-  只能 `Verify`/`None`。迁移失败按 Driver 负缓存：瞬时错误有界退避，永久
-  配置错误 fail-fast。迁移协议见 [ADR 0007](adr/0007-migration-mode-and-protocol.md)
-  （幂等语句、单一执行路径、无台账）。
-- **契约测试**：inmem Driver + eventtest 套件，覆盖上述全部语义（广播消费
-  基线锚定与起点语义/失败跳过且不阻塞/广播各自全收/水位单调；无参事件
-  的广播与认领；类型间不互相饿死；认领消费互斥（含并发认领）/接管/
-  接管计入重试/心跳/超时停续/退避重试/重试耗尽终态/迟到 Complete 与
-  Fail 不生效/新身份重放全部窗口内历史/超限行不占限额槽位；接管与终态
-  计数随 ClaimResult 与落库事实一致——普通发放零计数、接管发放
-  Takeovers=1、终态接管双计、Fail 重试重认领与 retrying 行重认领不计
-  接管且不认领侧置终态、混合批次只计接管行并可与 Attempts/落库状态
-  对账；公共的
-  ID 唯一与幂等 Append 首写为准、元数据透传、HeadPosition 基线锚点；
-  错误摘要与终态时刻仅终态写入（含接管终态仅写 failed\_at）、重试中与
-  迟到 Fail 不写、摘要截断与去控制字符；
-  持久结构初始化的幂等可重复执行；迁移契约 `RunMigrationSuite`（空库/
-  完整/部分/冲突、三模式 Driver 首启、导出物、并发首启、锁释放、
-  Lock=none、语句边界故障注入与回滚/收敛）；保留窗口清理资格
-  （RunRetentionSuite）；只读查询面 Inspector（`RunInspectorSuite`：
-  三类查询与 Claim/Fail/Complete 落库事实比对——状态与重试计数、分档
-  口径含 done 归档、failed 分页边界与摘要事实、只读稳定性）；管理面
-  重放（`RunAdminReplaySuite`：重放后可再认领并完成、重试计数归零与
-  循环重放、done/active/retrying/未知键无效果且判别统一、last_error
-  保留与 failed_at 清空、并发重放恰好一次生效、被接管后迟到重放不
-  污染新属主、互斥锁占用期间锁超时且行不变/释放后重放生效、观测事件
-  ok/no_effect/lock_timeout 结果与事件 × 身份一致））；延迟事件
-  （`RunDelayedDeliverySuite`：零值立即、到期边界含到时刻、Fetch / Claim
-  到期前过滤、信封透传、延迟行与广播水位的组合边界；`RunRetentionSuite`
-  增保留期组合用例；`RunTransactionalAppendSuite` 增 AppendTx 延迟用例；
-  `RunSuite` 增 Publish 路径用例）。
+- **存量消费者身份的重命名迁移**：归管理面（§5.1）。
 
-### 9.2 生产化能力（P1）
+### 9.2 扩展能力（P2）
 
-- **outbox（事务性入队）**：已落地——见 §6 表格「事务入队（可选）」行与
-  [ADR 0012](adr/0012-outbox-transactional-append-and-broadcast-ordering.md)。
-  core 不定义接口（事务载体是后端具体类型），pgxc / postgrec / inmem 各
-  提供 `TransactionalAppender`（`NewTransactionalAppender` 构造或经组合
-  对象 Store 聚合）：业务事务与事件入队原子提交/回滚，不需要事务内发布
-  的场景可跳过本面。广播位置语义已随本项重审定稿（§5.2）：事务内发布下
-  广播投递为尽力而为（可能被并发提交的更大 position 越过水位而漏投），
-  认领消费不受影响；契约套件 `RunTransactionalAppendSuite` 钉死回滚零
-  事件、提交前不可见、提交后可见、事务内幂等、回滚缺口与乱序边界。
-- **观测（接管计数）**：已落地——`Claim` 返回
-  `ClaimResult{Leases, Takeovers, TerminalFailed}`：`Takeovers` 统计本次
-  认领中「接管过期租约」而发放的数量（含终态接管；无主首认与 Fail 退避
-  期满的重认领不计入），`TerminalFailed` 独立统计认领动作直接置 failed
-  的数量（当前认领语义下置终态的下推条件要求租约已过期，故认领侧终态
-  必经接管路径，恒有 TerminalFailed ≤ Takeovers）；一次终态接管同时计入
-  两者。计数取自后端落库事实（SQL 后端为终态 UPDATE 影响行数与认领标记，
-  inmem 为内存计数），与 Inspector.ClaimState / claim\_count 可对账；
-  `Lease` 不承载接管标记（v0.x 允许破坏性变更）。观测面：<scope>.claim.takeover
-  与 <scope>.claim.terminal_failed 指标 + `ObserverV4.OnClaim` 事件（ADR 0008
-  与 [ADR 0011](adr/0011-claim-result-and-takeover-counting.md)）。
-- **管理面**：查询面 `Inspector` 已落地（§6 表格「查询面（可选）」行）：
-  只读可选接口、按能力探测接入，提供（事件 × 消费者身份）状态与重试
-  计数、按身份的状态分档计数（「待处理」= 该身份无认领行）、failed 事件
-  偏移分页列表；结果仅在保留窗口内可见（硬边界）。failed 手工重放与
-  Admin 加固已落地（§6 表格「管理面（可选）」行）：写操作由独立可选接口
-  `Admin` 承载、不进 Driver、不挂后端 Driver 类型，不经运行面类型获得
-  ——经后端 `NewAdmin` 构造或经组合对象 Store 聚合（同一内部构造路径）；
-  `ReplayFailed` 仅对 `failed` 终态重新置为可认领（`done` 不可逆、
-  不重放），语义与并发防护见 §5.3；加固约束（ADR 0010）：写路径持与
-  迁移执行共用的命名空间互斥锁（等待有界，上限经后端选项
-  `WithAdminLockWait` 配置）、行归属校验即 CAS、操作
-  来源观测（`<scope>.admin.replay` 与 `<scope>.admin.replay.duration`
-  指标 + slog 审计日志 + Observer 事件，
-  均为旁路）、错误可判别（`ErrAdminLockTimeout` / 迁移面哨兵 / 连接
-  故障分列，执行故障不折叠为 ok=false）。dead-letter 处置钩子已落地
-  （[ADR 0017](adr/0017-dead-letter-hook.md)）：`Driver.Fail` 返回
-  `FailResult`、`ClaimResult` 携带 `TerminalFailedEvents`，`Runner` 通过
-  `WithDeadLetterHandler` 在显式 `Fail` 终态与租约过期接管终态两条路径上以
-  独立 goroutine、best-effort 语义触发处置钩子并纳入 `Stop` 优雅等待。
-  剩余项仍在规划：存量消费者身份的重命名迁移（§5.1）。失败信息留存
-  （最后错误摘要与终态时刻）已落地（§5.3、
-  [ADR 0009](adr/0009-error-summary-persistence.md)），是 Inspector 查询
-  与重放的数据源。迁移侧无台账，不需要 reset/stamp 入口；schema 异常经
-  迁移重跑或人工修复。
-- **延迟事件**：已落地——见 §6 表格「延迟投递」行与
-  [ADR 0013](adr/0013-delayed-delivery-and-cross-instance-wakeup.md)。
-  信封可选字段 `DeliverAt`（零值=立即），Publish（`WithDeliverAt`）与
-  事务性入队（`RawEnvelope.DeliverAt`）均可设置；未到期行不满足
-  Fetch / Claim 的下推条件（判据时钟由 core 下推，过滤在单条操作内
-  完成）；保留窗口自可投递时刻起算（Postgres 后端为版本计划 v3 加列
-  `event.deliver_at timestamptz` 可空，零值行语义不变、无需回填）；
-  与广播消费组合的边界写进文档（§5.2）：延迟行被内存水位越过即不再
-  投递，需要定时必达用认领消费。
-- **低延迟唤醒**：跨实例推送已落地（pgxc）——见 §6 表格「跨实例唤醒
-  （可选）」行与 ADR 0013：仅信号、不承载投递保证（ADR 0003 边界不变）；
-  pgxc 走 LISTEN/NOTIFY（专用连接、断线重连、payload 只带 schema 名），
-  postgrec 退化轮询（不做实现，能力边界表注明），inmem 无跨实例面
-  （同进程 `LocalWake` 已覆盖）。
-- **合并投递**：已落地——见 §6 表格「合并投递」行与
-  [ADR 0014](adr/0014-coalescing-delivery.md)。信封可选字段
-  `CoalesceKey`（作用域 (Type, key)，与事件 ID 正交），Publish
-  （`WithCoalesceKey`）与事务性入队（`RawEnvelope.CoalesceKey`）均可
-  设置；Append 单条 CTE 原子「置同键待消费前驱 superseded + 插入新行」，
-  v1 保守取代范围仅覆盖无认领行的待消费前驱（活跃租约 / 退避 / 待接管 /
-  终态行不动）；Fetch / Claim 下推排除被取代行，一种机制同时服务广播与
-  认领两种消费模式（水位直接越过，HeadPosition / 基线锚点不变）；窗口
-  语义不内建——去抖经与 `WithDeliverAt` 组合表达；观测面：取代行数随
-  `AppendResult` 返回，core 发射 `<scope>.append.supersede` 计数，
-  Inspector 增 superseded 分档（pending 口径收窄为「无认领行且未取代」，
-  六档互斥且完备）；Postgres 后端为版本计划 v4 加列（expand-only），
-  混合版本下旧二进制照常消费被取代行——合并是优化不是正确性保证。
-
-### 9.3 扩展能力（P2）
-
-- **新后端**（均须过 eventtest 全套契约测试并给出能力边界表）：NATS
-  JetStream（首选）、RocketMQ（候选，限 5.x）、Redis Stream、RabbitMQ；
-  Kafka 排除。映射与边界详见
-  [ADR 0005](adr/0005-backend-capability-boundary.md)。
-- **可选拓展接口**（能力探测或后端具体构造，能力边界表标明各后端支持
-  度）：延迟事件与跨实例推送唤醒已提前落地（§9.2，形态见 §6 表格——
-  延迟事件为信封字段、唤醒为 pgxc 具体构造 `Wake`）；管理面查询、真
-  推送投递（DeliverySource）仍为规划项；outbox
-  （TransactionalAppender）已提前落地（§9.2）。
-- **事件链**：已落地——见 §6 表格「事件链」行与
-  [ADR 0018](adr/0018-event-chain.md)。信封可选字段
-  `CorrelationID`（链 ID，链根自身不设置）与 `CausationID`（直接前因
-  标识），Publish 的 `WithCorrelationID` / `WithCausationID` / `WithChain`
-  与事务性入队均可设置；纯透传（机制零耦合、不校验、不建索引、不做
-  Inspector 查询）；便捷派生 `Chain` / `Envelope.Chain()` / `WithChain`
-  一行传播，库不做自动传播；Postgres 后端为版本计划 v6 加列
-  （expand-only、不建索引），契约套件 `RunEventChainSuite`。
-- **批量认领**：已落地——`Driver.Claim` 以 `ClaimQuery.Limit` 原生支持单事务
-  一次抢多条，`Runner` 认领每轮按 `min(WithFetchLimit, 空闲并发槽位)` 批量
-  认领（§5.4、§9.1）；契约套件 `RunSuite` 钉死多轮分批耗尽、并发互斥、混合
-  批次计数与非正限额边界。不提供超越并发槽位的本地预取缓冲（避免未派发租约
-  空转过期、破坏优雅停机与 ADR 0014 合并投递取代窗口 / ADR 0016 分区公平）；
-  若未来确有高吞吐降 DB 往返或批量写下游需求，稳态低水位合批、批量心跳或批量
-  消费 Handler 作为独立能力另行评估。
+- **新后端**：NATS JetStream（首选）、RocketMQ（候选，限 5.x）、Redis
+  Stream、RabbitMQ，Kafka 排除——映射与边界见
+  [ADR 0005](adr/0005-backend-capability-boundary.md)，接入要求见 §8。
+- **真推送投递（DeliverySource）**：可选拓展接口，接入模式（能力探测或
+  后端具体构造）见 §8。
 - **限流/背压**：按类型限速，防止下游过载。
-- **分区公平调度**：已落地——见 §6 表格「分区公平」行与 §5.3、
-  [ADR 0016](adr/0016-partition-fair-claim.md)。信封可选字段
-  `PartitionKey`（Publish 的 `WithPartitionKey` 与事务性入队均可设置），
-  认领拾取按（分区内位次, position）交错：类型内的键级积压不再挤占其他
-  键（max-min 公平，单区独占时吞吐不降），无键行为与 position FIFO 完全
-  一致（退化等价）；退避不阻塞同区后继——分区公平不是分区串行，「每键
-  串行」（分区单飞）是另一能力、不做（ADR 0016 §2 已否决备选）；广播消
-  费不使用。Postgres 后端为版本计划 v5 加列（expand-only、不建索引），
-  契约套件 `RunPartitionFairnessSuite`。
 
-### 9.4 优先级依据
-
-- **基线（P0）**：定契约、定语义、跑通首个后端与契约测试。契约测试先于第二个
-  后端存在，语义即测试。
-- **生产化（P1）**：不破坏核心契约的生产化缺口（outbox、观测、管理面），每项
-  对应明确场景。
-- **扩展（P2）**：新后端与高级语义，涉及一致性论证（Redis 模拟租约、Kafka
-  排除、RocketMQ 版本与顺序边界）或面扩张（事件链），放契约测试成熟之后。
+优先级依据：基线（P0）先定契约与语义、跑通首个后端与契约测试，语义即
+测试；生产化（P1）补不破坏核心契约的缺口，每项对应明确场景；扩展（P2）
+涉及一致性论证或面扩张，放契约测试成熟之后。

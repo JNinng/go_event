@@ -28,7 +28,7 @@ Redis 等），以及契约测试套件 eventtest。需要决定仓库与依赖�
 
 > 注记：观测依赖决策已由 [ADR 0008](0008-observability.md) 取代——core 直接
 > 依赖 otel metric API 并跟随全局装配，不再采用可注入 `Metrics` 接口。
-> 设计口径见 design.md §4/§9.1。
+> 设计口径见 design.md §4/§6。
 
 ## 理由
 

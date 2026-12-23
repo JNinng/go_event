@@ -11,7 +11,7 @@
 SLA 观测的关键事实。落地本项之前没有接管专属的观测面：`Attempts` 混合
 显式 Fail 重试与过期租约接管两种来源，`Attempts > 1` 不能当作接管计数；
 接管仅在停机放弃路径有间接前兆（`<scope>.lease.abandoned`）。设计口径
-（design.md §9.2）早已定为 `Claim` 返回
+（design.md §5.3）早已定为 `Claim` 返回
 `ClaimResult{Leases, Takeovers, TerminalFailed}`，本 ADR 记录形态与计数
 口径的定稿。
 
